@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Tetris } from './tetris/game/Tetris';
 import { InputMapper, BTN_LEFT, BTN_RIGHT, BTN_UP, BTN_DOWN, BTN_ROTATE, BTN_DROP } from './tetris/imu/InputMapper';
 import SingleIMUController from '../utils/imuController';
@@ -11,7 +11,6 @@ import { useCalibration } from '../context/CalibrationContext';
 import { CalibrationModal } from './CalibrationModal';
 import { ModalBackdrop } from './ModalBackdrop';
 import { Blocks } from 'lucide-react';
-import { normalizeImuSample } from '../utils/imuNormalize';
 import { gripOf } from '../utils/fingerCalibration';
 import { GloveCursor, HoldFollow, posToCell } from '../utils/gloveCursor';
 import { sampleDt } from '../utils/sampleClock';
@@ -106,6 +105,32 @@ interface TetrisGameProps {
   useLeftHand: boolean;
 }
 
+/** Všetko, čo je z enginu vidieť na obrazovke, ako jeden reťazec: zmena = treba prekresliť (lacné, ~200 buniek). */
+function viewKey(t: Tetris): string {
+  const a = t.active;
+  let k = a ? `${a.blocks.map((b) => b[0] + ',' + b[1]).join(';')}|${t.activeColor ?? ''}` : '-';
+  k += `|${t.score}|${t.nextQueue.map((p) => p.kind + p.color).join(',')}|`;
+  for (const row of t.board) for (const c of row) k += c ?? '.';
+  return k;
+}
+
+/** Mriežka poľa (200 prázdnych buniek) sa nemení: vykreslí sa raz, nie pri každom prekreslení hry. */
+const GridLines = memo(function GridLines() {
+  return (
+    <div
+      className="absolute inset-3 grid"
+      style={{
+        gridTemplateColumns: `repeat(${COLS}, ${CELL_SIZE}px)`,
+        gridTemplateRows: `repeat(${ROWS}, ${CELL_SIZE}px)`,
+      }}
+    >
+      {Array.from({ length: COLS * ROWS }).map((_, i) => (
+        <div key={i} className="border border-slate-200" />
+      ))}
+    </div>
+  );
+});
+
 export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps) {
   const cfg = useConfig();
   const [score, setScore] = useState(0);
@@ -142,7 +167,6 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
 
   // === STAV KALIBRÁCIE (z globálneho kontextu) ===
   const { isCalibrated, neutralQuat, requestCalibration } = useCalibration();
-  const [imuDebug, setImuDebug] = useState<any>({});
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   // Hlavný effect hry beží raz na hru: hodnoty, ktoré sa menia počas hry, číta cez refy. Predtým boli v uzávere zachytené
   // pri štarte (wsConnected vždy false -> hra sa počas kalibrácie nezmrazila) a onBackToMenu bol v závislostiach – je to nová
@@ -287,7 +311,6 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
     tetris: Tetris;
     inputMapper: InputMapper;
     lastGravity: number;
-    intervalId: number;
     lastImuTime: number;
     waitForFingerRelease: boolean;
     blockEquipped: boolean;      // Či je blok "equipnutý" (môžeš s ním hýbať)
@@ -330,7 +353,6 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
       tetris,
       inputMapper,
       lastGravity: Date.now() / 1000,
-      intervalId: 0,
       lastImuTime: 0,
       waitForFingerRelease: false,
       blockEquipped: true,   // Prvý blok je equipnutý
@@ -495,7 +517,6 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
       // Ruka podľa zariadenia (stream posiela 'hand'), výber v menu len ako záloha
       const hand = detail.hand === 'left' || detail.hand === 'right' ? detail.hand : useLeftHand ? 'left' : 'right';
       const st = gloveRef.current!.step({ sample, hand, hold: manualGrip, dt });
-      const out = st.out;
       // bunka pod kurzorom (na rozlíšenie ťuknutia od presunu)
       const gridX = Math.round(posToCell(st.position.x, COLS));
       const gridY = Math.round(posToCell(st.position.y, ROWS));
@@ -588,20 +609,6 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
         gripStartCellRef.current = null;
       }
 
-      const imuN = normalizeImuSample(sample.imu);
-      // Aktualizovať stav debug overlay (pre kalibráciu)
-      setImuDebug({
-        pitch: Math.round(imuN.pitchDeg * 10) / 10,
-        roll: Math.round(imuN.rollDeg * 10) / 10,
-        yaw: Math.round(imuN.yawDeg * 10) / 10,
-        gyro: out.gyro,
-        quat: sample.imu.quatW !== undefined ? {
-          w: sample.imu.quatW ?? 0,
-          x: sample.imu.quatX ?? 0,
-          y: sample.imu.quatY ?? 0,
-          z: sample.imu.quatZ ?? 0,
-        } : undefined,
-      });
     };
     window.addEventListener('imu-sample', handleImuSample);
 
@@ -612,12 +619,9 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
 
       if (g.isGameOver) return;
 
-      // Pokiaľ kalibrácia nie je dokončená, preskočiť herné aktualizácie (len ak je WS pripojené)
-      if (calibFrozenRef.current) {
-        // stále vyvolať render aby UI zobrazilo kalibračný modal/overlay
-        forceUpdate({});
-        return;
-      }
+      // Pokiaľ kalibrácia nie je dokončená, preskočiť herné aktualizácie (len ak je WS pripojené).
+      // Kalibračný modal má vlastný stav, hru netreba prekresľovať.
+      if (calibFrozenRef.current) return;
 
       // Ak sú otvorené nastavenia, preskočiť aktualizácie
       if (!showSettingsRef.current) {
@@ -723,18 +727,26 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
 
         setScore(g.tetris.score);
       }
-
-      forceUpdate({});
     };
 
-    if (gameRef.current) {
-      gameRef.current.intervalId = window.setInterval(loop, 1000 / 60);
-    }
+    // Slučka hry beží s obrazovkou (requestAnimationFrame), nie na vlastnom časovači: setInterval(1000/60) nebol zosúladený
+    // s obnovou displeja (pohyb trhal) a každý tik prekreslil celú hru. Teraz sa React prekreslí len keď sa zmení to,
+    // čo je na poli vidieť (viewKey): blok, pole, nasledujúce bloky alebo skóre. Pohyb bloku rukavicou/klávesmi (mení engine
+    // mimo slučky) sa tak prejaví v najbližšom snímku.
+    let raf = 0;
+    let shownKey = '';
+    const frame = () => {
+      raf = requestAnimationFrame(frame);
+      loop();
+      const g = gameRef.current;
+      if (!g) return;
+      const key = viewKey(g.tetris);
+      if (key !== shownKey) { shownKey = key; forceUpdate({}); }
+    };
+    raf = requestAnimationFrame(frame);
 
     return () => {
-      if (gameRef.current) {
-        clearInterval(gameRef.current.intervalId);
-      }
+      cancelAnimationFrame(raf);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('imu-sample', handleImuSample);
     };
@@ -861,17 +873,7 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
             }}
           >
             {/* Grid lines */}
-            <div
-              className="absolute inset-3 grid"
-              style={{
-                gridTemplateColumns: `repeat(${COLS}, ${CELL_SIZE}px)`,
-                gridTemplateRows: `repeat(${ROWS}, ${CELL_SIZE}px)`,
-              }}
-            >
-              {Array.from({ length: COLS * ROWS }).map((_, i) => (
-                <div key={i} className="border border-slate-200" />
-              ))}
-            </div>
+            <GridLines />
 
             {/* Board cells */}
             {gameRef.current?.tetris.board.map((row, y) =>

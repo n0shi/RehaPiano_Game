@@ -25,7 +25,7 @@ import { useConfig } from '../config/ConfigContext';
 import { useCalibration } from '../context/CalibrationContext';
 import { CalibrationModal } from './CalibrationModal';
 import type { AppConfig } from '../config/config';
-import { normalizeAdc, normalizeImuSample } from '../utils/imuNormalize';
+import { normalizeAdc } from '../utils/imuNormalize';
 import type { FingerState } from '../utils/fingerCalibration';
 import { GloveCursor, HoldFollow } from '../utils/gloveCursor';
 
@@ -367,7 +367,6 @@ export function GameBoard({
   const imuCtrlRef = useRef<SingleIMUController | null>(gloveRef.current.ctrl);
   const lastImuTsRef = useRef<number | null>(null);
   const { isCalibrated, neutralQuat, requestCalibration } = useCalibration();
-  const [imuDebug, setImuDebug] = useState<any>({});
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   // Allow player to pass through placed blocks when enabled (helps finish stuck levels)
   const [passThroughEnabled, setPassThroughEnabled] = useState<boolean>(false);
@@ -751,21 +750,6 @@ export function GameBoard({
         const st = gloveRef.current!.step({ sample, hand, hold, dt });
         const out = st.out;
 
-        const imuN = normalizeImuSample(sample.imu);
-        // Aktualizácia debug dát pre kalibráciu
-        setImuDebug({
-          pitch: Math.round(imuN.pitchDeg * 10) / 10,
-          roll: Math.round(imuN.rollDeg * 10) / 10,
-          yaw: Math.round(imuN.yawDeg * 10) / 10,
-          gyro: out.gyro,
-          grip: out.grip,
-          quat: sample.imu.quatW !== undefined ? {
-            w: sample.imu.quatW ?? 0,
-            x: sample.imu.quatX ?? 0,
-            y: sample.imu.quatY ?? 0,
-            z: sample.imu.quatZ ?? 0,
-          } : undefined,
-        });
 
         // Aktualizovať UI stavy
         setLeftPressed(grab);

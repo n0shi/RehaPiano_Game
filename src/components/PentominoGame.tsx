@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, memo } from 'react';
 import { sampleDt } from '../utils/sampleClock';
 import SingleIMUController from '../utils/imuController';
 import { useConfig } from '../config/ConfigContext';
@@ -55,13 +55,84 @@ const TARGET_FILL = 'rgba(253, 230, 138, 0.55)'; // cieľová plocha (jemná žl
 const SAMPLE_TIMEOUT_MS = 2000;     // (stream sa každých ~40 s na ~1 s preruší, preto nie menej)  bez vzoriek dlhšie ako toto sa gesto preruší a pred ďalším treba uvoľniť prsty
 const EMPTY_SNAPSHOT: ManipSnapshot = { live: null, cursor: null, hoverUid: null };
 // Zmenilo sa niečo, čo kreslí React (všetko okrem kurzora)?
-function sameSnap(a: ManipSnapshot, b: ManipSnapshot): boolean {
+const IMU_DEBUG_INTERVAL_MS = 100; // ladiaci panel IMU: najviac 10 obnovení za sekundu
+
+/**
+ * Zmenila sa snímka tak, že ju treba prekresliť Reactom? Plynulé hodnoty držaného bloku (desatinná poloha cx/cy, uhol, prevrat) sa
+ * sem nepočítajú: tie sa kreslia priamo do DOM (drawLive), ako kurzor. Predtým sa každý snímok ťahania (~60×/s) prekreslila celá hra.
+ * React sa prekreslí len pri zmene bloku/orientácie, zachytení/pustení, zmene náhľadu dosadnutia (= iná bunka) a zvýraznenia.
+ */
+function sameStructure(a: ManipSnapshot, b: ManipSnapshot): boolean {
   if (a.hoverUid !== b.hoverUid) return false;
   const x = a.live, y = b.live;
   if (!x || !y) return x === y;
-  return x.uid === y.uid && x.grid === y.grid && x.cx === y.cx && x.cy === y.cy && x.angle === y.angle &&
-    x.flipScale === y.flipScale && x.grabbed === y.grabbed && x.ghost === y.ghost;
+  return x.uid === y.uid && x.grid === y.grid && x.grabbed === y.grabbed && x.ghost === y.ghost;
 }
+
+/** Poloha a natočenie držaného bloku (prvok má left/top = ľavý horný roh poľa, transform-origin v strede bloku). */
+function liveTransform(live: { cx: number; cy: number; angle: number; flipScale: number; grid: boolean[][] }, cell: number): string {
+  const pw = live.grid[0]?.length ?? 0, ph = live.grid.length;
+  return `translate(${(live.cx - pw / 2) * cell}px, ${(live.cy - ph / 2) * cell}px) rotate(${live.angle}deg) scaleX(${live.flipScale})`;
+}
+
+/** Bunky jedného bloku. Memo: pri prekreslení hry sa bloky, ktoré sa nezmenili (orientácia, farba), znova nevytvárajú. */
+const PieceCells = memo(function PieceCells({ grid, color, cell }: { grid: boolean[][]; color: string; cell: number }) {
+  return (
+    <>
+      {grid.map((row, r) =>
+        row.map((on, c) =>
+          on ? (
+            <div
+              key={`cell-${r}-${c}`}
+              className="absolute rounded"
+              style={{ left: c * cell + 3, top: r * cell + 3, width: cell - 6, height: cell - 6, backgroundColor: color }}
+            >
+              {/* Farebný obrys */}
+              <div
+                className="absolute inset-0 rounded border-4 pointer-events-none"
+                style={{ borderColor: `color-mix(in srgb, ${color} 30%, black)` }}
+              />
+            </div>
+          ) : null
+        )
+      )}
+    </>
+  );
+});
+
+/** Cieľový tvar levelu (len vonkajší obrys). Mení sa len s levelom, preto memo. */
+const TargetOutline = memo(function TargetOutline({ shape, cell, fill }: { shape: boolean[][]; cell: number; fill: string }) {
+  return (
+    <>
+      {shape.map((row, r) =>
+        row.map((on, c) => {
+          if (!on) return null;
+          const edge = (rr: number, cc: number) => (shape[rr]?.[cc] ? '0px' : '4px');
+          return (
+            <div
+              key={`target-${r}-${c}`}
+              className="absolute pointer-events-none"
+              style={{
+                left: 12 + c * cell,
+                top: 12 + r * cell,
+                width: cell,
+                height: cell,
+                boxSizing: 'border-box',
+                borderStyle: 'solid',
+                borderColor: '#000000',
+                backgroundColor: fill, // cieľová plocha je zreteľne odlíšená od zvyšku poľa
+                borderTopWidth: edge(r - 1, c),
+                borderBottomWidth: edge(r + 1, c),
+                borderLeftWidth: edge(r, c - 1),
+                borderRightWidth: edge(r, c + 1),
+              }}
+            />
+          );
+        })
+      )}
+    </>
+  );
+});
 const SELECTED_OUTLINE = '#17647d'; // obrys vybraného bloku (rovnaká farba ako v Tangrame)
 
 type Props = {
@@ -131,7 +202,9 @@ export function PentominoGame({
   const [levelPlacedCounts, setLevelPlacedCounts] = useState<number[]>([]);
   // Snímka stavu z PieceManipulator: kurzor, držaný/otáčaný blok, náhľad dosadnutia (prekresľuje sa po snímkach)
   const [snap, setSnap] = useState<ManipSnapshot>(EMPTY_SNAPSHOT);
-  const snapRef = useRef<ManipSnapshot>(EMPTY_SNAPSHOT);
+  const snapRef = useRef<ManipSnapshot>(EMPTY_SNAPSHOT);   // posledná snímka odovzdaná Reactu (len štruktúra, pozri sameStructure)
+  const latestSnapRef = useRef<ManipSnapshot>(EMPTY_SNAPSHOT); // posledná snímka z manipulátora (aj plynulá poloha a uhol)
+  const liveElRef = useRef<HTMLDivElement | null>(null);       // prvok držaného/otáčaného bloku
   const cursorElRef = useRef<HTMLDivElement | null>(null);
   const cursorShownRef = useRef({ x: NaN, y: NaN, grip: false, vis: false });
   const cellSizeRef = useRef(CELL_SIZE);
@@ -146,6 +219,13 @@ export function PentominoGame({
     const cs = cellSizeRef.current, x = 12 + c.col * cs, y = 12 + c.row * cs;
     if (x !== st.x || y !== st.y) { el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`; st.x = x; st.y = y; }
     if (c.grip !== st.grip) { el.dataset.grip = c.grip ? 'true' : 'false'; st.grip = c.grip; }
+  };
+  // Držaný/otáčaný blok: poloha a uhol priamo do DOM (bez prekreslenia Reactu), ako kurzor. Prvok patrí bloku s rovnakým uid.
+  const drawLive = (live: ManipSnapshot['live']) => {
+    const el = liveElRef.current;
+    if (!el || !live || el.dataset.liveUid !== live.uid) return;
+    const tf = liveTransform(live, cellSizeRef.current);
+    if (el.style.transform !== tf) el.style.transform = tf;
   };
   const [activePieceId, setActivePieceId] = useState<string | null>(null); // UID aktívneho kúska, null = žiadny
   const [originalPosition, setOriginalPosition] = useState<{row: number, col: number} | null>(null); // Pôvodná pozícia pri presúvaní
@@ -192,6 +272,7 @@ export function PentominoGame({
   const [showImuDebug, setShowImuDebug] = useState<boolean>(false);
   showImuDebugRef.current = showImuDebug;
   const [imuDebug, setImuDebug] = useState<any>({});
+  const imuDebugAtRef = useRef(0);
   const { isCalibrated, neutralQuat, neutralQuats, requestCalibration, showCalibrationModal } = useCalibration();
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [handRolled, setHandRolled] = useState<boolean>(false); // rukavica rozpoznaná ako otočená (vstavané osi pre otočenú polohu)
@@ -371,8 +452,10 @@ export function PentominoGame({
       render: (s) => {
         // Kurzor sa kreslí priamo do DOM (bez Reactu): predtým každý pohyb kurzora (60×/s) prekreslil celú hru = lag.
         // React sa prekreslí len keď sa zmení blok (poloha, uhol, náhľad dosadnutia) alebo zvýraznenie.
+        latestSnapRef.current = s;
         drawCursor(s.cursor);
-        if (!sameSnap(snapRef.current, s)) { snapRef.current = s; setSnap(s); }
+        drawLive(s.live);
+        if (!sameStructure(snapRef.current, s)) { snapRef.current = s; setSnap(s); }
         const grabbed = !!s.live?.grabbed;
         if (grabbed !== grabbedRef.current) { grabbedRef.current = grabbed; setIsGripping(grabbed); }
       },
@@ -500,7 +583,9 @@ export function PentominoGame({
 
         recRef.current?.add(now, detail, { grip, active: input.moving, x: position.x, y: position.y, rolled: rolledNow });
 
-        if (showImuDebugRef.current) {
+        // Ladiaci panel (klávesa D): len keď je otvorený a najviac 10× za sekundu – každé setImuDebug prekreslí celú hru
+        if (showImuDebugRef.current && now - imuDebugAtRef.current >= IMU_DEBUG_INTERVAL_MS) {
+          imuDebugAtRef.current = now;
           const nMain = normalizeImuSample(sample.imu, 1);
           setImuDebug({
             pitch: Math.round(nMain.pitchDeg * 10) / 10,
@@ -1246,33 +1331,7 @@ export function PentominoGame({
 
               {/* Cieľový tvar (obrysy) */}
               {/* Len vonkajší obrys cieľa: čiara sa kreslí iba tam, kde susedná bunka nie je súčasťou cieľa */}
-              {currentLevel.targetShape.map((row, r) =>
-                row.map((cell, c) => {
-                  if (!cell) return null;
-                  const t = currentLevel.targetShape;
-                  const edge = (rr: number, cc: number) => (t[rr]?.[cc] ? '0px' : '4px');
-                  return (
-                    <div
-                      key={`target-${r}-${c}`}
-                      className="absolute pointer-events-none"
-                      style={{
-                        left: 12 + c * CELL_SIZE,
-                        top: 12 + r * CELL_SIZE,
-                        width: CELL_SIZE,
-                        height: CELL_SIZE,
-                        boxSizing: 'border-box',
-                        borderStyle: 'solid',
-                        borderColor: '#000000',
-                        backgroundColor: TARGET_FILL, // cieľová plocha je zreteľne odlíšená od zvyšku poľa
-                        borderTopWidth: edge(r - 1, c),
-                        borderBottomWidth: edge(r + 1, c),
-                        borderLeftWidth: edge(r, c - 1),
-                        borderRightWidth: edge(r, c + 1),
-                      }}
-                    />
-                  );
-                })
-              )}
+              <TargetOutline shape={currentLevel.targetShape} cell={CELL_SIZE} fill={TARGET_FILL} />
 
               {/* Náhľad dosadnutia držaného bloku: kam dosadne po uvoľnení prstov */}
               {snap.live?.ghost && (() => {
@@ -1303,6 +1362,9 @@ export function PentominoGame({
               {placedPieces.map((piece, index) => {
                 // Blok, ktorý práve drží/otáča ruka alebo klávesy, sa kreslí z desatinnej polohy a uhla (bez skokov po bunkách)
                 const live = snap.live && snap.live.uid === piece.uid ? snap.live : null;
+                // plynulé hodnoty (poloha, uhol) z najnovšej snímky: tie istej snímky sa medzitým kreslili priamo do DOM (drawLive)
+                const latest = latestSnapRef.current.live;
+                const liveNow = live && latest && latest.uid === live.uid ? latest : live;
                 const pg = live ? live.grid : piece.grid;
                 const pw = pg[0]?.length ?? 0;
                 const ph = pg.length;
@@ -1317,17 +1379,21 @@ export function PentominoGame({
                 return (
                 <div
                   key={`placed-${piece.uid ?? index}`}
+                  ref={live ? liveElRef : undefined}
+                  data-live-uid={live ? live.uid : undefined}
                   className={`absolute ${isActive ? 'cursor-move' : 'cursor-pointer'}${isActive && !live ? ' piece-selected-pulse' : ''}`}
                   style={{
-                    left: live ? 12 + (live.cx - pw / 2) * CELL_SIZE : 12 + piece.col * CELL_SIZE,
-                    top: live ? 12 + (live.cy - ph / 2) * CELL_SIZE : 12 + piece.row * CELL_SIZE,
+                    // držaný blok: left/top = roh poľa, poloha v transform (mení ju drawLive bez Reactu, len kompozícia, bez prepočtu rozloženia)
+                    left: live ? 12 : 12 + piece.col * CELL_SIZE,
+                    top: live ? 12 : 12 + piece.row * CELL_SIZE,
                     // Rozmery len počas ťahania/otáčania (transform-origin = stred bloku); inak by prázdne rohy boli klikateľné
                     ...(live
                       ? {
                           width: pw * CELL_SIZE,
                           height: ph * CELL_SIZE,
                           transformOrigin: '50% 50%',
-                          transform: `rotate(${live.angle}deg) scaleX(${live.flipScale})`,
+                          transform: liveTransform({ ...liveNow!, grid: live.grid }, CELL_SIZE),
+                          willChange: 'transform',
                           zIndex: 30,
                           pointerEvents: 'none' as const,
                         }
@@ -1376,31 +1442,7 @@ export function PentominoGame({
                     setDragPosition({ x: e.clientX, y: e.clientY });
                   }}
                 >
-                  {pg.map((row, r) =>
-                    row.map((cell, c) =>
-                      cell ? (
-                        <div
-                          key={`cell-${r}-${c}`}
-                          className="absolute rounded"
-                          style={{
-                            left: c * CELL_SIZE + 3,
-                            top: r * CELL_SIZE + 3,
-                            width: CELL_SIZE - 6,
-                            height: CELL_SIZE - 6,
-                            backgroundColor: piece.color,
-                          }}
-                        >
-                          {/* Farebný obrys */}
-                          <div
-                            className="absolute inset-0 rounded border-4 pointer-events-none"
-                            style={{
-                              borderColor: `color-mix(in srgb, ${piece.color} 30%, black)`,
-                            }}
-                          />
-                        </div>
-                      ) : null
-                    )
-                  )}
+                  <PieceCells grid={pg} color={piece.color} cell={CELL_SIZE} />
                 </div>
                 );
               })}

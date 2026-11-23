@@ -17,6 +17,8 @@ const REST_MS = 2000;      // uvoľnená ruka, bez pohybu (meria sa po REST_SETT
 const MOTION_MS = 3000;    // uvoľnené prsty, krúženie zápästím
 const GRIP_SKIP_MS = 300;  // začiatok stisku (prsty sa ešte zatvárajú) sa do sily stisku nepočíta
 const MIN_GRIP_SAMPLES = 40;
+const PROGRESS_UI_MS = 50; // priebeh krokov a držania sa prekresľuje najviac ~20× za sekundu (vzorky chodia ~125×/s)
+const sameBools = (a: boolean[], b: boolean[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 // TEST: klávesy Q W E R T fungujú ako prepínače (netreba držať všetkých 5 naraz).
 // false = pôvodné správanie (treba držať všetky klávesy súčasne)
@@ -40,7 +42,15 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
   // Stav stlačenia prstov (0-4: malíček -> palec)
   const [fingerStates, setFingerStates] = useState<boolean[]>([false, false, false, false, false]);
   const [allPressedFor, setAllPressedFor] = useState<number>(0);
-  const [lastQuat, setLastQuat] = useState<Quat | null>(null);
+  // Posledný quaternion (na uloženie neutrálnej polohy). Ref, nie stav: nikde sa nezobrazuje, a ako stav prekresľoval modal pri každej
+  // vzorke (~125×/s) a reštartoval effect držania stisku, ktorý ho mal v závislostiach.
+  const lastQuatRef = useRef<Quat | null>(null);
+  const progAtRef = useRef(0); // kedy sa naposledy zobrazil priebeh (PROGRESS_UI_MS)
+  const shownHoldRef = useRef(0); // naposledy zobrazený čas držania stisku (ms)
+  /** Priebeh kroku do UI: najviac raz za PROGRESS_UI_MS, začiatok (0) a koniec (1) vždy hneď. */
+  const showProg = (p: number, now: number) => {
+    if (p <= 0 || p >= 1 || now - progAtRef.current >= PROGRESS_UI_MS) { progAtRef.current = now; setPhaseProg(p); }
+  };
   const allPressedStartRef = useRef<number | null>(null);
   const calibrationDoneRef = useRef<boolean>(false);
   const pressedKeysRef = useRef<Set<string>>(new Set());
@@ -111,7 +121,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
           pressedKeysRef.current.has('t'),
         ];
         const combined = imuFingerStatesRef.current.map((v, i) => v || kbStates[i]);
-        setFingerStates(combined);
+        setFingerStates((p) => (sameBools(p, combined) ? p : combined));
       }
     };
 
@@ -126,7 +136,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
         pressedKeysRef.current.has('t'),
       ];
       const combined = imuFingerStatesRef.current.map((v, i) => v || kbStates[i]);
-      setFingerStates(combined);
+      setFingerStates((p) => (sameBools(p, combined) ? p : combined));
     };
 
     window.addEventListener('keydown', handleKeyDown);
@@ -160,12 +170,12 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
 
       // Extrahovať quaternion pre kalibráciu
       if (imu.quatW !== undefined) {
-        setLastQuat({
+        lastQuatRef.current = {
           w: imu.quatW ?? 0,
           x: imu.quatX ?? 0,
           y: imu.quatY ?? 0,
           z: imu.quatZ ?? 0,
-        });
+        };
       }
 
       // ADC prstov v poradí kanálov 1-5
@@ -178,7 +188,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
       if (ph === 'rest' || ph === 'motion') {
         if (phaseStartRef.current === null) phaseStartRef.current = now;
         imuFingerStatesRef.current = [false, false, false, false, false];
-        setFingerStates([false, false, false, false, false]);
+        setFingerStates((p) => (p.some(Boolean) ? [false, false, false, false, false] : p));
         // najprv odpočet na prečítanie pokynu, až potom meranie
         const el = now - phaseStartRef.current - PREP_MS;
         if (el < 0) { setPrepLeft(Math.ceil(-el / 1000)); setPhaseProg(0); return; }
@@ -187,7 +197,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
         if (ph === 'motion') motionBufRef.current.push(fingersRaw);
         else if (el >= REST_SETTLE_MS) restBufRef.current.push(fingersRaw);
         const prog = Math.min(1, el / dur);
-        setPhaseProg(prog);
+        showProg(prog, now);
         if (prog >= 1) {
           if (ph === 'rest') {
             const c = computeFingerCal(restBufRef.current, [], restBufRef.current);
@@ -206,14 +216,14 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
         const pr = rs0 ? fingersRaw.map((v, i) => provisionalPressed(v, rs0.rest[i], rs0.noise[i])) : fingersRaw.map(() => false);
         const shown = useLeftHand ? pr : pr.slice().reverse();
         imuFingerStatesRef.current = shown;
-        setFingerStates(shown);
+        setFingerStates((p) => (sameBools(p, shown) ? p : shown));
         if (phaseStartRef.current === null) phaseStartRef.current = now;
         const el = now - phaseStartRef.current - PREP_MS;
         if (el < 0) { setPrepLeft(Math.ceil(-el / 1000)); setPhaseProg(0); return; }
         setPrepLeft(0);
         if (pr.filter(Boolean).length >= 3) holdBufRef.current.push(fingersRaw); // ruka ešte drží (pustená ruka sa nepočíta)
         const prog = Math.min(1, el / HOLD_MS);
-        setPhaseProg(prog);
+        showProg(prog, now);
         if (prog >= 1 && pendingQuatRef.current) {
           const hold = holdBufRef.current.length >= HOLD_MIN_SAMPLES ? holdBufRef.current : [];
           saveFingerCal(handKeyOf(handKeyRef.current), computeFingerCal(restBufRef.current, motionBufRef.current, gripBufRef.current, hold));
@@ -245,7 +255,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
         pressedKeysRef.current.has('t'),
       ];
       const combined = newStates.map((v, i) => v || kbStates[i]);
-      setFingerStates(combined);
+      setFingerStates((p) => (sameBools(p, combined) ? p : combined));
     };
 
     window.addEventListener('imu-sample', handleImuSample);
@@ -262,18 +272,20 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
       // Inicializovať začiatok a resetovať progres len keď naozaj začneme
       if (allPressedStartRef.current === null) {
         allPressedStartRef.current = performance.now();
+        shownHoldRef.current = 0;
         setAllPressedFor(0);
       }
 
       const loop = () => {
         if (allPressedStartRef.current === null) return;
         const elapsed = performance.now() - allPressedStartRef.current;
-        setAllPressedFor(elapsed);
+        // priebeh držania: najviac ~20× za sekundu (dokončenie sa vyhodnocuje v každom snímku)
+        if (elapsed - shownHoldRef.current >= PROGRESS_UI_MS) { shownHoldRef.current = elapsed; setAllPressedFor(elapsed); }
 
         if (elapsed >= CALIBRATION_THRESHOLD_MS) {
           // dokončiť kalibráciu a zastaviť RAF
           calibrationDoneRef.current = true;
-          const quat = lastQuat ?? { w: 1, x: 0, y: 0, z: 0 };
+          const quat = lastQuatRef.current ?? { w: 1, x: 0, y: 0, z: 0 };
           // Kalibrácia prstov sa merala: pokračuje krok 4 (držanie stisku v pohybe), uloží sa a dokončí až po ňom
           if (!skipFingersRef.current && restStatsRef.current && gripBufRef.current.length >= MIN_GRIP_SAMPLES) {
             pendingQuatRef.current = quat;
@@ -305,7 +317,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [fingerStates, showCalibrationModal, lastQuat, calibrate, wsConnected]);
+  }, [fingerStates, showCalibrationModal, calibrate, wsConnected]);
 
   // Dve ruky: pri prechode na ďalšiu ruku vyčisti stav (prsty, progres, naposledy videný quaternion)
   useEffect(() => {
@@ -315,7 +327,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
     imuFingerStatesRef.current = [false, false, false, false, false];
     setFingerStates([false, false, false, false, false]);
     setAllPressedFor(0);
-    setLastQuat(null);
+    lastQuatRef.current = null;
     resetFingerCal(false);
   }, [dual, calibratingHand]);
 
