@@ -7,6 +7,7 @@ import { Puzzle, Shapes, Hand, Blocks } from 'lucide-react';
 import { Settings, Plus, Minus } from 'lucide-react';
 import { WebSocketStatus } from './components/WebSocketStatus';
 import { MenuCursor } from './components/MenuCursor';
+import { PerfOverlay } from './components/PerfOverlay';
 import { ShapeTraceModal } from './components/ShapeTraceModal';
 import { AuthScreen } from './components/AuthScreen';
 import { AccountBadge } from './components/AccountPanel';
@@ -403,6 +404,7 @@ export default function App() {
     return (
       <>
         <WebSocketStatus hideCalibrationButton />
+        <PerfOverlay />
         <AuthScreen />
       </>
     );
@@ -410,6 +412,7 @@ export default function App() {
 
   return (
     <>
+      <PerfOverlay />
       <WebSocketStatus
         hideCalibrationButton={screen === 'menu' || (screen === 'gameSelection' && !isCalibrated)}
         showCalibratedLabel={screen === 'gameSelection'}
