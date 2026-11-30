@@ -591,15 +591,18 @@ export function TetrisGame({ onBackToMenu, level, useLeftHand }: TetrisGameProps
         // === POHYB pri stisku: blok ide za rukou ako v Pentomine ===
         // Na začiatku presunu sa kurzor "položí" na blok; potom je cieľ bloku bunka pod kurzorom (v Level 2 len vodorovne).
         // Blok ide k cieľu po bunkách (moveToward), takže neprejde cez iné bloky.
+        // Kurzor zodpovedá ľavej hornej obsadenej bunke bloku (activeEdge), nie počiatku tvaru: počiatok býva mimo poľa (zvislé I
+        // má bunky v x+2), kurzor však nejde pod bunku 0, a tak sa blok po otočení pri ľavej stene odsunul o 1–2 stĺpce a späť ku
+        // stene sa už nedostal. Okraj sa prepočíta z aktuálneho tvaru pri každej vzorke, takže otočenie počas presunu ho neposunie.
         const follow = followRef.current;
-        const active = g.tetris.active!;
+        const edge = g.tetris.activeEdge!;
         if (!follow.active || followPieceRef.current !== g.tetris.placedCount) {
-          follow.begin(gloveRef.current!, active.x, active.y);
+          follow.begin(gloveRef.current!, edge.x, edge.y);
           followPieceRef.current = g.tetris.placedCount;
           if (!gripStartCellRef.current) gripStartCellRef.current = { x: gridX, y: gridY };
         } else {
           const t = follow.target(st.position);
-          if (t) g.tetris.moveToward(t.x, level === 1 ? t.y : active.y);
+          if (t) g.tetris.moveEdgeToward(t.x, level === 1 ? t.y : edge.y);
         }
       }
 

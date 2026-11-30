@@ -116,6 +116,28 @@ export class Tetris {
     }
   }
 
+  /**
+   * Ľavá a horná obsadená bunka aktívneho bloku (nie počiatok tvaru). Počiatok `x` býva mimo poľa: zvislé I má bunky v stĺpci x+2,
+   * T/L/J/S/Z po otočení v x+1, takže pri ľavej stene je x = -1 alebo -2.
+   */
+  get activeEdge(): { x: number; y: number } | null {
+    if (!this.active) return null;
+    let x = Infinity, y = Infinity;
+    for (const [bx, by] of this.active.blocks) { x = Math.min(x, bx); y = Math.min(y, by); }
+    return { x, y };
+  }
+
+  /**
+   * Ako moveToward, ale cieľ je bunka ľavého horného okraja bloku (activeEdge), nie počiatok tvaru. Presun rukou mapuje kurzor
+   * (bunky 0..n-1) na okraj bloku: s počiatkom sa blok s prázdnym stĺpcom vľavo (napr. po otočení pri ľavej stene) nedostal k stene.
+   * Prepočet ide z aktuálneho tvaru, takže platí aj po otočení počas presunu.
+   */
+  moveEdgeToward(ex: number, ey: number): void {
+    const e = this.activeEdge;
+    if (!e || !this.active) return;
+    this.moveToward(ex + this.active.x - e.x, ey + this.active.y - e.y);
+  }
+
   rotate(): boolean {
     if (!this.active) return false;
 
