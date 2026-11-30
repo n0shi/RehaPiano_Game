@@ -44,7 +44,6 @@ type GameMenuProps = {
   onSelectGame: (game: 'pattern' | 'pentominoes' | 'tetris', maxLevels: number) => void;
   hand: HandType;
   onChangeSettings: () => void;
-  dual?: boolean;
   patternLevelIndex: number;
   setPatternLevelIndex: (i: number) => void;
   pentoLevelIndex: number;
@@ -55,7 +54,7 @@ const cardKeys = (go: () => void) => (e: React.KeyboardEvent) => {
   if (e.target !== e.currentTarget) return;
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); }
 };
-function GameMenu({ onSelectGame, hand, onChangeSettings, dual = false, patternLevelIndex, setPatternLevelIndex, pentoLevelIndex, setPentoLevelIndex }: GameMenuProps) {
+function GameMenu({ onSelectGame, hand, onChangeSettings, patternLevelIndex, setPatternLevelIndex, pentoLevelIndex, setPentoLevelIndex }: GameMenuProps) {
   // Scaling logic
   const [scale, setScale] = useState(1);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -97,7 +96,7 @@ function GameMenu({ onSelectGame, hand, onChangeSettings, dual = false, patternL
                 <div>
                   <p className="text-slate-600 text-md">Aktívna ruka</p>
                   <p className="text-slate-800 flex items-center gap-2 text-lg font-bold">
-                    {dual ? 'Obe ruky' : hand === 'left' ? 'Ľavá' : 'Pravá'}
+                    {hand === 'left' ? 'Ľavá' : 'Pravá'}
                   </p>
                 </div>
               </div>
@@ -113,12 +112,10 @@ function GameMenu({ onSelectGame, hand, onChangeSettings, dual = false, patternL
           </div>
           <div
             role="button"
-            tabIndex={dual ? -1 : 0}
-            aria-disabled={dual}
-            onClick={() => { if (!dual) onSelectGame('pattern', LEVEL_OPTIONS[patternLevelIndex]); }}
-            onKeyDown={cardKeys(() => { if (!dual) onSelectGame('pattern', LEVEL_OPTIONS[patternLevelIndex]); })}
-            title={dual ? 'Režim dvoch rúk je zatiaľ len pre Pentomino' : undefined}
-            className={`bg-white rounded-2xl shadow-xl p-8 hover:shadow-2xl transition-all hover:scale-105 text-left group cursor-pointer ${dual ? 'opacity-40 pointer-events-none' : ''}`}
+            tabIndex={0}
+            onClick={() => onSelectGame('pattern', LEVEL_OPTIONS[patternLevelIndex])}
+            onKeyDown={cardKeys(() => onSelectGame('pattern', LEVEL_OPTIONS[patternLevelIndex]))}
+            className="bg-white rounded-2xl shadow-xl p-8 hover:shadow-2xl transition-all hover:scale-105 text-left group cursor-pointer"
           >
             <div className="bg-blue-100 w-16 h-16 rounded-xl flex items-center justify-center mb-6 group-hover:bg-blue-200 transition-colors">
               <Puzzle className="w-8 h-8 text-blue-600" />
@@ -246,8 +243,7 @@ function GameMenu({ onSelectGame, hand, onChangeSettings, dual = false, patternL
           </div>
 
           <div
-            className={`bg-white rounded-2xl shadow-xl p-8 text-left hover:shadow-2xl transition-all hover:scale-105 ${dual ? 'opacity-40 pointer-events-none' : ''}`}
-            title={dual ? 'Režim dvoch rúk je zatiaľ len pre Pentomino' : undefined}
+            className="bg-white rounded-2xl shadow-xl p-8 text-left hover:shadow-2xl transition-all hover:scale-105"
           >
             <div className="bg-green-100 hover:bg-green-200 w-16 h-16 rounded-xl flex items-center justify-center mb-6">
               <Blocks className="w-8 h-8 text-green-600" />
@@ -310,8 +306,7 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>('menu');
   const [useLeftHand, setUseLeftHand] = useState(true);
   const [gameType, setGameType] = useState<GameType>('original');
-  const { setActiveHand, isCalibrated, startDualMode, handMode } = useCalibration();
-  const dualHands = handMode === 'dual';
+  const { setActiveHand, isCalibrated } = useCalibration();
   // Zvolený počet úrovní na kartách (index do LEVEL_OPTIONS); platí pre klik aj pre klávesy L / P
   const [patternLevelIndex, setPatternLevelIndex] = useState(1);
   const [pentoLevelIndex, setPentoLevelIndex] = useState(1);
@@ -345,16 +340,12 @@ export default function App() {
         setUseLeftHand(false);
         setActiveHand('right');
         setScreen('gameSelection');
-      } else if (key === 'd') {
-        setUseLeftHand(false);
-        startDualMode();
-        setScreen('gameSelection');
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [screen, setActiveHand, startDualMode, sessionStarted]);
+  }, [screen, setActiveHand, sessionStarted]);
 
   // Klávesové skratky pre výber hry (počet úrovní podľa voľby na karte)
   useEffect(() => {
@@ -364,7 +355,7 @@ export default function App() {
       if (typing(e)) return;
       const key = e.key.toLowerCase();
 
-      if (key === 'l' && !dualHands) {
+      if (key === 'l') {
         // Pattern / original
         setGameType('original');
         setLevelsCount(LEVEL_OPTIONS[patternLevelIndex]);
@@ -379,18 +370,11 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [screen, dualHands, sessionStarted, patternLevelIndex, pentoLevelIndex]);
+  }, [screen, sessionStarted, patternLevelIndex, pentoLevelIndex]);
 
   const handleHandSelection = (leftHand: boolean) => {
     setUseLeftHand(leftHand);
     setActiveHand(leftHand ? 'left' : 'right');
-    setScreen('gameSelection');
-  };
-
-  // Obe ruky naraz (Pentomino): kalibrujú sa obe ruky, ovládanie robia spolu
-  const handleDualSelection = () => {
-    setUseLeftHand(false);
-    startDualMode();
     setScreen('gameSelection');
   };
 
@@ -457,7 +441,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-4">
+              <div className="grid grid-cols-2 gap-4">
                 {/* Left Hand */}
                 <button
                   onClick={() => handleHandSelection(true)}
@@ -480,20 +464,6 @@ export default function App() {
                     <div className="text-6xl transform scale-x-[-1]">✋</div>
                     <div className="text-center">
                       <p className="text-xl font-semibold text-slate-800 mb-1">PRAVÁ</p>
-                    </div>
-                  </div>
-                </button>
-
-                {/* Both Hands (Pentomino) */}
-                <button
-                  onClick={handleDualSelection}
-                  className="relative p-8 rounded-2xl border-2 border-slate-200 hover:border-purple-300 hover:shadow-md transition-all hover:scale-105"
-                >
-                  <div className="flex flex-col items-center gap-4">
-                    <div className="text-6xl">🙌</div>
-                    <div className="text-center">
-                      <p className="text-xl font-semibold text-slate-800 mb-1">OBE RUKY</p>
-                      <p className="text-sm text-slate-500">len Pentomino</p>
                     </div>
                   </div>
                 </button>
@@ -527,7 +497,6 @@ export default function App() {
       {screen === 'gameSelection' && (
         <GameMenu
           hand={useLeftHand ? 'left' : 'right'}
-          dual={dualHands}
           patternLevelIndex={patternLevelIndex}
           setPatternLevelIndex={setPatternLevelIndex}
           pentoLevelIndex={pentoLevelIndex}
@@ -556,7 +525,6 @@ export default function App() {
 
       {screen === 'game' && gameType === 'pentomino' && (
         <PentominoGame
-          dualHands={dualHands}
           useLeftHand={useLeftHand}
           fingerKeys={fingerKeys}
           fingerNames={fingerNames}

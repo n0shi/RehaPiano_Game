@@ -17,6 +17,8 @@ const REST_MS = 2000;      // uvoľnená ruka, bez pohybu (meria sa po REST_SETT
 const MOTION_MS = 3000;    // uvoľnené prsty, krúženie zápästím
 const GRIP_SKIP_MS = 300;  // začiatok stisku (prsty sa ešte zatvárajú) sa do sily stisku nepočíta
 const MIN_GRIP_SAMPLES = 40;
+const PRE_GRIP_LOOKBACK_MS = 250; // základná poloha = otvorená ruka toľko pred stiskom (stisk sám nakloní rukavicu)
+const PRE_GRIP_HISTORY_MS = 800;
 const PROGRESS_UI_MS = 50; // priebeh krokov a držania sa prekresľuje najviac ~20× za sekundu (vzorky chodia ~125×/s)
 const sameBools = (a: boolean[], b: boolean[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
@@ -30,11 +32,8 @@ interface CalibrationModalProps {
 
 type Quat = { w: number; x: number; y: number; z: number };
 
-export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: CalibrationModalProps) {
-  const { showCalibrationModal, calibrate, hideCalibrationModal, isCalibrated, handMode, calibratingHand } = useCalibration();
-  const dual = handMode === 'dual';
-  // V režime dvoch rúk sa kalibruje najprv ľavá, potom pravá – usporiadanie prstov podľa aktuálnej ruky
-  const useLeftHand = dual ? calibratingHand === 'left' : useLeftHandProp;
+export function CalibrationModal({ useLeftHand = false }: CalibrationModalProps) {
+  const { showCalibrationModal, calibrate, hideCalibrationModal, isCalibrated } = useCalibration();
   const cfg = useConfig();
   const { enterModal, exitModal } = useModal();
   const wsConnected = typeof window !== 'undefined' && !!(window as any).__wsConnected;
@@ -45,6 +44,10 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
   // Posledný quaternion (na uloženie neutrálnej polohy). Ref, nie stav: nikde sa nezobrazuje, a ako stav prekresľoval modal pri každej
   // vzorke (~125×/s) a reštartoval effect držania stisku, ktorý ho mal v závislostiach.
   const lastQuatRef = useRef<Quat | null>(null);
+  // Základná (normálna) poloha sa berie z OTVORENEJ ruky tesne pred stiskom, nie počas neho: stisk sám nakloní rukavicu o 3–7°, takže
+  // poloha zo stisku nesedela s uvoľnenou rukou (ukazovateľ normálnej polohy v kreslení ukazoval odchýlku, aj keď ruka bola v strede).
+  const quatHistRef = useRef<{ t: number; q: Quat }[]>([]);
+  const preGripQuatRef = useRef<Quat | null>(null);
   const progAtRef = useRef(0); // kedy sa naposledy zobrazil priebeh (PROGRESS_UI_MS)
   const shownHoldRef = useRef(0); // naposledy zobrazený čas držania stisku (ms)
   /** Priebeh kroku do UI: najviac raz za PROGRESS_UI_MS, začiatok (0) a koniec (1) vždy hneď. */
@@ -162,8 +165,6 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
     const handleImuSample = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (!detail) return;
-      // Dve ruky: reaguj len na vzorky ruky, ktorá sa práve kalibruje
-      if (dual && detail.hand !== calibratingHand) return;
 
       const adc: number[] = Array.isArray(detail.adc) ? detail.adc : [];
       const imu = detail.imu || {};
@@ -176,6 +177,9 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
           y: imu.quatY ?? 0,
           z: imu.quatZ ?? 0,
         };
+        const tq = performance.now(), hist = quatHistRef.current;
+        hist.push({ t: tq, q: lastQuatRef.current });
+        while (hist.length && hist[0].t < tq - PRE_GRIP_HISTORY_MS) hist.shift();
       }
 
       // ADC prstov v poradí kanálov 1-5
@@ -260,7 +264,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
 
     window.addEventListener('imu-sample', handleImuSample);
     return () => window.removeEventListener('imu-sample', handleImuSample);
-  }, [showCalibrationModal, useLeftHand, cfg, wsConnected, dual, calibratingHand, calibrate]);
+  }, [showCalibrationModal, useLeftHand, cfg, wsConnected, calibrate]);
 
   // Skontrolovať či sú všetky prsty stlačené a podržať pre kalibráciu
   useEffect(() => {
@@ -273,6 +277,11 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
       if (allPressedStartRef.current === null) {
         allPressedStartRef.current = performance.now();
         shownHoldRef.current = 0;
+        // poloha otvorenej ruky: posledná vzorka staršia ako PRE_GRIP_LOOKBACK_MS pred začiatkom stisku (prsty sa zatvárajú postupne)
+        const tStart = allPressedStartRef.current, hist = quatHistRef.current;
+        let pre: Quat | null = null;
+        for (const h of hist) { if (h.t <= tStart - PRE_GRIP_LOOKBACK_MS) pre = h.q; else break; }
+        preGripQuatRef.current = pre ?? hist[0]?.q ?? null;
         setAllPressedFor(0);
       }
 
@@ -285,7 +294,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
         if (elapsed >= CALIBRATION_THRESHOLD_MS) {
           // dokončiť kalibráciu a zastaviť RAF
           calibrationDoneRef.current = true;
-          const quat = lastQuatRef.current ?? { w: 1, x: 0, y: 0, z: 0 };
+          const quat = preGripQuatRef.current ?? lastQuatRef.current ?? { w: 1, x: 0, y: 0, z: 0 };
           // Kalibrácia prstov sa merala: pokračuje krok 4 (držanie stisku v pohybe), uloží sa a dokončí až po ňom
           if (!skipFingersRef.current && restStatsRef.current && gripBufRef.current.length >= MIN_GRIP_SAMPLES) {
             pendingQuatRef.current = quat;
@@ -318,18 +327,6 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
   }, [fingerStates, showCalibrationModal, calibrate, wsConnected]);
-
-  // Dve ruky: pri prechode na ďalšiu ruku vyčisti stav (prsty, progres, naposledy videný quaternion)
-  useEffect(() => {
-    if (!dual) return;
-    calibrationDoneRef.current = false;
-    allPressedStartRef.current = null;
-    imuFingerStatesRef.current = [false, false, false, false, false];
-    setFingerStates([false, false, false, false, false]);
-    setAllPressedFor(0);
-    lastQuatRef.current = null;
-    resetFingerCal(false);
-  }, [dual, calibratingHand]);
 
   // Resetovať stavy prstov keď sa modal zatvorí
   useEffect(() => {
@@ -414,7 +411,7 @@ export function CalibrationModal({ useLeftHand: useLeftHandProp = false }: Calib
           </div>
 
           <h2 className="text-3xl font-extrabold text-slate-900 mb-3">
-            Kalibrácia senzora{dual && calibratingHand ? ` – ${calibratingHand === 'left' ? 'ĽAVÁ ruka (1/2)' : 'PRAVÁ ruka (2/2)'}` : ''}
+            Kalibrácia senzora
           </h2>
           {/* Kroky kalibrácie: 1 pokoj, 2 pohyb zápästia, 3 stisk */}
           <div className="flex gap-2 mb-4 text-xs font-semibold">

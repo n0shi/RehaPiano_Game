@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { sampleDt } from '../utils/sampleClock';
 import SingleIMUController from '../utils/imuController';
-import { useCalibration } from '../context/CalibrationContext';
 import {
   Dir, HandKey, ProfileFit, clearProfiles, fitAxisProfile, hasProfiles, loadProfiles, saveProfile,
 } from '../utils/axisCalibration';
@@ -24,13 +23,12 @@ const REC_MS = 6000;
 type Props = { leftHand: boolean; onClose: () => void };
 
 export function AxisCalibrationModal({ leftHand, onClose }: Props) {
-  const { handMode } = useCalibration();
   const [phase, setPhase] = useState<'intro' | 'run' | 'result'>('intro');
   const [stepIdx, setStepIdx] = useState(0);
   const [stage, setStage] = useState<'prep' | 'rec'>('prep');
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [result, setResult] = useState<ProfileFit | null>(null);
-  const [hand, setHand] = useState<HandKey>(handMode === 'dual' ? 'right' : leftHand ? 'left' : 'right');
+  const [hand, setHand] = useState<HandKey>(leftHand ? 'left' : 'right');
   const [live, setLive] = useState(false);
 
   const dataRef = useRef<Record<Dir, Vec3[]>>({ right: [], left: [], up: [], down: [] });
@@ -57,7 +55,6 @@ export function AxisCalibrationModal({ leftHand, onClose }: Props) {
     const onSample = (ev: Event) => {
       const d = (ev as CustomEvent).detail;
       if (!d) return;
-      if (handMode === 'dual' && d.hand && d.hand !== 'right') return;
       const detected: HandKey | null = d.hand === 'left' ? 'left' : d.hand === 'right' ? 'right' : null;
       if (detected && detected !== handRef.current && recRef.current.dir === null) setHand(detected);
       const now = Date.now();
@@ -79,7 +76,7 @@ export function AxisCalibrationModal({ leftHand, onClose }: Props) {
       window.removeEventListener('imu-sample', onSample as EventListener);
       window.clearInterval(t);
     };
-  }, [handMode]);
+  }, []);
 
   // prehrávanie krokov: 3 s príprava (ruka v pokoji, nulový náklon), 6 s záznam
   useEffect(() => {

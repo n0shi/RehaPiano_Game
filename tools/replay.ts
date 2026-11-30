@@ -4,6 +4,7 @@
 //   tools/replay.sh tools/recordings/pose_20261102_110016            (menu preset)
 //   tools/replay.sh --preset game tools/recordings/pose_*            (Pentomino/drawing preset, several recordings)
 //   tools/replay.sh --no-rest-recenter <rec>                         (zero only at the first sample; tests automatic pose detection)
+//   tools/replay.sh --no-rest-recenter --freeze-pose <rec>           (zero once, no automatic recenter either: hand turned without re-zeroing)
 //   tools/replay.sh --model legacy|axes3d|gravity <rec>              (cursor model, default = CURSOR_MODEL in src/utils/cursorModel.ts)
 //
 // Columns per direction step (A_right, B_up, ...), cursor in screen units (1 = half of the screen, x right, y down):
@@ -25,15 +26,17 @@ const SCREEN = { w: 1920, h: 1080 };
 const args = process.argv.slice(2);
 let preset: 'menu' | 'game' = 'menu';
 let restRecenter = true;
+let freezePose = false;
 let model: CursorModel = CURSOR_MODEL;
 const recs: string[] = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--preset') preset = args[++i] as any;
   else if (args[i] === '--no-rest-recenter') restRecenter = false;
+  else if (args[i] === '--freeze-pose') freezePose = true;
   else if (args[i] === '--model') model = args[++i] as CursorModel;
   else recs.push(args[i]);
 }
-if (!recs.length) { console.error('usage: tools/replay.sh [--preset menu|game] [--no-rest-recenter] <recording dir or samples.jsonl> ...'); process.exit(1); }
+if (!recs.length) { console.error('usage: tools/replay.sh [--preset menu|game] [--no-rest-recenter] [--freeze-pose] <recording dir or samples.jsonl> ...'); process.exit(1); }
 
 function makeController(): SingleIMUController {
   const c = new SingleIMUController();
@@ -69,6 +72,7 @@ function replay(file: string) {
   if (haveCal) saveFingerCal(hand, computeFingerCal(rest, motion, grip.slice(Math.floor(grip.length * 0.3))));
 
   const c = makeController();
+  c.freezePose = freezePose; // no automatic recenter when the glove turns
   const steps = new Map<string, { pts: Pt[]; rolled: number; grip: number; rho: number[] }>();
   let last = 0, prevStep = '', first = true, recenters = 0, n = 0, ctrlGrip = 0;
   let turnEnd = 0, rolledAt = 0;

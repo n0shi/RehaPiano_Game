@@ -8,7 +8,7 @@
 // Zmena: prepíšte CURSOR_MODEL nižšie a prebuildujte, alebo bez prebuildu v konzole prehliadača:
 //   localStorage.setItem('rehapiano.cursorModel', 'gravity')   a obnoviť stránku   (späť: localStorage.removeItem('rehapiano.cursorModel'))
 export type CursorModel = 'legacy' | 'axes3d' | 'gravity';
-export const CURSOR_MODEL: CursorModel = 'axes3d';
+export const CURSOR_MODEL: CursorModel = 'gravity'; // od 2026-11-23 (predtým 'axes3d'): osi z gravitácie, rovnaký výpočet v oboch polohách ruky aj pre ľavú ruku
 
 const MODELS: CursorModel[] = ['legacy', 'axes3d', 'gravity'];
 

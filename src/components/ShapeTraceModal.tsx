@@ -11,6 +11,8 @@ import { outline, evaluate, sizeLabel, REF_SCALE, MIN_STROKE_POINTS, type ShapeK
 import { useCalibration } from '../context/CalibrationContext';
 import { useConfig } from '../config/ConfigContext';
 import { MenuCursor } from './MenuCursor';
+import { TremorFilter, cursorTremorConfig } from '../utils/tremorFilter';
+import { createCursorController } from '../utils/gloveCursor';
 import { AxisCalibrationModal } from './AxisCalibrationModal';
 
 // Voliteľné okno "Skúška kreslenia": hráč vyberie tvar, stisne všetky prsty (pero dole)
@@ -24,7 +26,8 @@ const SHAPES: { key: ShapeKey; label: string; glyph: string }[] = [
   { key: 'rhombus', label: 'Kosoštvorec', glyph: '◇' },
 ];
 
-const CURSOR_SMOOTH = 0.35;
+// Vyhladenie kurzora: tlmenie trasu (utils/tremorFilter.ts, rovnaké ako v hrách) namiesto pôvodného EMA 0,35 na vzorku – v pokoji a pri
+// pomalom ťahu tlmí tras (čiara sa netrasie), pri rýchlom pohybe sa otvorí.
 // Otočená ruka ("kosť") mala navyše One Euro filter (0,9 Hz, beta 0,006). Na zázname kruhu (pose_20261102) tremor takmer neznížil
 // (3,00 vs 3,01 px), ale pridal oneskorenie 13 px (bez neho 5 px) a nerovnomernú rýchlosť kurzora voči ruke (33 % vs 11 %): pri pomalšom
 // úseku kruhu kurzor zaostal a pri zrýchlení ho prudko dobehol. Preto sa už nepoužíva; ostáva len CURSOR_SMOOTH ako v zvyčajnej polohe.
@@ -57,7 +60,7 @@ const RELEASE_LOOKBACK_MS = 80; // koniec ťahu: body z posledných 80 ms pred u
 type Props = { leftHand: boolean; onClose: () => void };
 
 export function ShapeTraceModal({ leftHand, onClose }: Props) {
-  const { handMode, neutralQuat, neutralQuats } = useCalibration();
+  const { neutralQuat } = useCalibration();
   const cfg = useConfig() as any;
   const { user, recordConsent } = useAuth();
   const recRef = useRef<SessionRecorder | null>(null); // záznam dát z rukavice (len so súhlasom používateľa)
@@ -89,6 +92,9 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
   const recenterRef = useRef(true);
   const sizeRef = useRef({ w: 800, h: 600 });
   const cursorRef = useRef({ x: 400, y: 300, vis: false });
+  const tremorRef = useRef(new TremorFilter(cursorTremorConfig()));
+  /** Kurzor skočí na (x, y) bez vyhladenia (nový nulový bod, koniec ťahu, zmena veľkosti plátna). */
+  const placeCursor = (x: number, y: number) => { cursorRef.current.x = x; cursorRef.current.y = y; tremorRef.current.reset({ x, y }); };
   const trailRef = useRef<Pt[]>([]);          // body aktuálneho ťahu v px
   const penRef = useRef(false);
   const rolledRef = useRef(false);
@@ -104,9 +110,9 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
   const shapeKeyRef = useRef(shapeKey); shapeKeyRef.current = shapeKey;
   const levelRef = useRef(level); levelRef.current = level;
   const lastSampleRef = useRef(0);
-  const propsRef = useRef({ leftHand, handMode });
-  propsRef.current = { leftHand, handMode };
-  homeNeutralRef.current = handMode === 'dual' ? neutralQuats.right : neutralQuat;
+  const propsRef = useRef({ leftHand });
+  propsRef.current = { leftHand };
+  homeNeutralRef.current = neutralQuat;
 
   const shapePx = useCallback((): Pt[] => {
     const { w, h } = sizeRef.current;
@@ -188,7 +194,7 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
       const w = wrap.clientWidth, h = wrap.clientHeight, dpr = window.devicePixelRatio || 1;
       cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
       sizeRef.current = { w, h };
-      cursorRef.current.x = w / 2; cursorRef.current.y = h / 2;
+      placeCursor(w / 2, h / 2);
       anchorRef.current = { x: w / 2, y: h / 2 };
       render();
     };
@@ -202,11 +208,11 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
   useEffect(() => {
     if (phase !== 'draw' || !userId || !recordConsent) return;
     const rec = new SessionRecorder(userId, 'drawing', {
-      hand: handMode === 'dual' ? 'right' : leftHand ? 'left' : 'right', cursorModel: currentCursorModel(),
+      hand: leftHand ? 'left' : 'right', cursorModel: currentCursorModel(),
     });
     recRef.current = rec;
     return () => { recRef.current = null; void rec.stop(); };
-  }, [phase, userId, recordConsent, leftHand, handMode]);
+  }, [phase, userId, recordConsent, leftHand]);
   useEffect(() => {
     if (phase !== 'draw') return;
     recRef.current?.event({ type: 'shape', shape: shapeKey, level, scale: LEVELS.find((l) => l.level === level)!.scale, w: sizeRef.current.w, h: sizeRef.current.h });
@@ -245,8 +251,11 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
       ctrlRef.current = c;
     }
     if (!homeCtrlRef.current) {
-      const h = new SingleIMUController();
-      h.gyroDivisor = 1; h.linearTilt = true; h.angleTilt = true; h.precisionScale = 1;
+      // Ukazovateľ normálnej polohy: rovnaký model pohybu ako kurzor (predtým holý kontrolér = pôvodný model 'legacy' s mŕtvou zónou
+      // a saturáciou, takže bod ukazoval iný smer než kurzor) a nulový bod len z kalibrácie: freezePose vypne automatické vynulovanie
+      // pri zmene polohy rukavice (predtým sa po ~0,7 s pokoja "domov" posunul tam, kde ruka práve bola).
+      const h = createCursorController();
+      h.freezePose = true;
       homeCtrlRef.current = h;
     }
     recenterRef.current = true;
@@ -261,7 +270,6 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
       if (!d || !ctrl) return;
       const p = propsRef.current;
       if (axisCalOpenRef.current) return; // beží kalibrácia osí
-      if (p.handMode === 'dual' && d.hand && d.hand !== 'right') return;
       const now = Date.now();
       const dt = sampleDt(d, now - (lastTs || now)); // hodiny streamera (utils/sampleClock.ts)
       lastTs = now; lastSampleRef.current = now;
@@ -269,9 +277,9 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
       if (recenterRef.current) {
         ctrl.recenter(d.imu || {}); recenterRef.current = false;
         anchorRef.current = { x: sizeRef.current.w / 2, y: sizeRef.current.h / 2 };
-        cursorRef.current.x = anchorRef.current.x; cursorRef.current.y = anchorRef.current.y;
+        placeCursor(anchorRef.current.x, anchorRef.current.y);
       }
-      const left = p.handMode === 'dual' ? false : d.hand === 'left' ? true : d.hand === 'right' ? false : p.leftHand;
+      const left = d.hand === 'left' ? true : d.hand === 'right' ? false : p.leftHand;
       applyAxisCorr(ctrl, left ? 'left' : 'right');
       ctrl.freezePose = penRef.current; // počas ťahu sa nulový bod nesmie meniť (vznikla by neviditeľná stena)
       const seqBefore = ctrl.recenterSeq;
@@ -313,8 +321,10 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
         const cx = Math.max(0, Math.min(w, tx)), cy = Math.max(0, Math.min(h, ty));
         a.x += cx - tx; a.y += cy - ty;
         tx = cx; ty = cy;
-        c.x += CURSOR_SMOOTH * (tx - c.x);
-        c.y += CURSOR_SMOOTH * (ty - c.y);
+        const tf = tremorRef.current;
+        tf.unit = h / 2; // jednotka polohy = polovica plátna (ako v hrách)
+        const q = tf.filter({ x: tx, y: ty }, dt);
+        c.x = q.x; c.y = q.y;
         c.vis = true;
       };
 
@@ -326,7 +336,7 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
       const recalibrate = () => {
         ctrl.recenter(d.imu || {});
         anchorRef.current = { x: w / 2, y: h / 2 }; // nový nulový bod v tejto polohe ruky, kurzor do stredu
-        c.x = w / 2; c.y = h / 2;
+        placeCursor(w / 2, h / 2);
         releaseUntilRef.current = 0;
         c.vis = true;
         trailRef.current = [];
@@ -350,7 +360,7 @@ export function ShapeTraceModal({ leftHand, onClose }: Props) {
           if (penRef.current && ts.length === tr.length) {
             while (tr.length > MIN_STROKE_POINTS && ts[ts.length - 1] >= now - RELEASE_LOOKBACK_MS) { tr.pop(); ts.pop(); }
             const end = tr[tr.length - 1];
-            if (end) { c.x = end[0]; c.y = end[1]; }
+            if (end) placeCursor(end[0], end[1]);
           }
           releaseUntilRef.current = now + RELEASE_FREEZE_MS;
         }

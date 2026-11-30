@@ -136,7 +136,6 @@ const TargetOutline = memo(function TargetOutline({ shape, cell, fill }: { shape
 const SELECTED_OUTLINE = '#17647d'; // obrys vybraného bloku (rovnaká farba ako v Tangrame)
 
 type Props = {
-  dualHands?: boolean; // ovládanie OBOMA rukami naraz (ľavá + pravá), obe robia ten istý pohyb spolu
   useLeftHand: boolean;
   fingerKeys: string[];
   fingerNames: string[];
@@ -154,7 +153,6 @@ type DraggingPiece = {
 };
 
 export function PentominoGame({
-  dualHands = false,
   useLeftHand,
   fingerKeys,
   fingerNames,
@@ -242,11 +240,7 @@ export function PentominoGame({
   const scaleRef = useRef<number>(1); // Ref pre scale - použité v mouse handleroch
   const contentRef = useRef<HTMLDivElement>(null);
   // IMU ovládač
-  const imuCtrlRef = useRef<SingleIMUController | null>(null); // jedna ruka / v režime dvoch rúk PRAVÁ (hlavná)
-  const imuCtrlLRef = useRef<SingleIMUController | null>(null); // režim dvoch rúk: ĽAVÁ
-  // Režim dvoch rúk: posledné vzorky/výstupy kontrolérov z oboch rúk
-  const dualRef = useRef<{ left: { sample: any; out: any; ts: number } | null; lastLeftTs: number; rightTs: number }>({ left: null, lastLeftTs: 0, rightTs: 0 });
-  const [dualMissing, setDualMissing] = useState<string | null>(null); // ktorá ruka nedodáva dáta
+  const imuCtrlRef = useRef<SingleIMUController | null>(null);
   const lastImuTsRef = useRef<number | null>(null);
   const lastSampleAtRef = useRef<number>(0); // čas poslednej vzorky (strážca straty dát)
   const gridRef = useRef(grid);
@@ -273,7 +267,7 @@ export function PentominoGame({
   showImuDebugRef.current = showImuDebug;
   const [imuDebug, setImuDebug] = useState<any>({});
   const imuDebugAtRef = useRef(0);
-  const { isCalibrated, neutralQuat, neutralQuats, requestCalibration, showCalibrationModal } = useCalibration();
+  const { isCalibrated, neutralQuat, requestCalibration, showCalibrationModal } = useCalibration();
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [handRolled, setHandRolled] = useState<boolean>(false); // rukavica rozpoznaná ako otočená (vstavané osi pre otočenú polohu)
   // Kotva kurzora (ako v menu a v "Skúške kreslenia"): poloha = kotva + náklon. Pri okraji sa kotva posúva s kurzorom, aby sa nenahromadil náklon
@@ -302,11 +296,11 @@ export function PentominoGame({
   useEffect(() => {
     if (!recUserId || !recordConsent) return;
     const rec = new SessionRecorder(recUserId, 'pentomino', {
-      hand: dualHands ? 'both' : useLeftHand ? 'left' : 'right', cursorModel: currentCursorModel(),
+      hand: useLeftHand ? 'left' : 'right', cursorModel: currentCursorModel(),
     });
     recRef.current = rec;
     return () => { recRef.current = null; void rec.stop(); };
-  }, [recUserId, recordConsent, dualHands, useLeftHand]);
+  }, [recUserId, recordConsent, useLeftHand]);
   useEffect(() => {
     recRef.current?.event({ type: 'level', index: currentLevelIndex });
   }, [currentLevelIndex, recUserId, recordConsent]);
@@ -420,7 +414,7 @@ export function PentominoGame({
     }
   }, [wsConnected, isCalibrated, requestCalibration]);
 
-  // Vytvor IMU kontroléry (jedna ruka = 1, dve ruky = 2)
+  // Vytvor IMU kontrolér
   const ensureCtrls = () => {
     if (!gloveRef.current) {
       // Vrstva pohybu ruky -> kurzor (utils/gloveCursor.ts). Pentomino-špecifické: pri uvoľnení ostane kurzor na bloku, vynulovanie
@@ -436,7 +430,6 @@ export function PentominoGame({
       });
     }
     imuCtrlRef.current = gloveRef.current.ctrl;
-    if (dualHands) imuCtrlLRef.current = gloveRef.current.ensureLeft();
   };
 
   // Manipulátor bloku + gestá kurzora. Vytvoria sa raz; stav hry čítajú cez refy, zmeny hlásia cez commit/select/render.
@@ -470,30 +463,15 @@ export function PentominoGame({
   useEffect(() => {
     ensureCtrls();
     ensureManip();
-    if (dualHands) {
-      if (neutralQuats.right) imuCtrlRef.current?.calibrateNeutral(neutralQuats.right);
-      if (neutralQuats.left) imuCtrlLRef.current?.calibrateNeutral(neutralQuats.left);
-    } else if (imuCtrlRef.current && neutralQuat) {
+    if (imuCtrlRef.current && neutralQuat) {
       imuCtrlRef.current.calibrateNeutral(neutralQuat);
     }
     gloveRef.current?.reset();
     manipRef.current?.reset();
     inputRef.current?.reset();
-  }, [neutralQuat, neutralQuats, dualHands, useLeftHand]);
+  }, [neutralQuat, useLeftHand]);
 
   useEffect(() => () => manipRef.current?.dispose(), []);
-
-  // Režim dvoch rúk: upozorni, ak jedno zariadenie nedodáva dáta
-  useEffect(() => {
-    if (!dualHands) { setDualMissing(null); return; }
-    const id = window.setInterval(() => {
-      const t = Date.now();
-      const leftOk = !!dualRef.current.left && t - dualRef.current.left.ts < 1500;
-      const rightOk = t - dualRef.current.rightTs < 1500;
-      setDualMissing(!leftOk && !rightOk ? 'obe ruky' : !leftOk ? 'ľavá ruka' : !rightOk ? 'pravá ruka' : null);
-    }, 700);
-    return () => window.clearInterval(id);
-  }, [dualHands]);
 
   // Strata dát: po sekunde bez vzorky sa gesto preruší (blok sa pustí na mriežku), kurzor zmizne a treba uvoľniť prsty
   useEffect(() => {
@@ -525,41 +503,19 @@ export function PentominoGame({
         if (!detail) return;
         const sample = { imu: detail.imu || {}, adc: detail.adc || [], fingers: detail.fingers, ts: Date.now() } as any;
 
-        // === REŽIM DVOCH RÚK ===
-        // Ľavá ruka len aktualizuje svoj kontrolér; celá logika hry beží na vzorkách pravej ruky
-        // a pracuje so zlúčenými hodnotami (obe ruky musia robiť pohyb spolu).
-        let dualL: { sample: any; out: any; ts: number } | null = null;
-        if (dualHands) {
-          const h = detail.hand;
-          if (h !== 'left' && h !== 'right') return;
-          const tN = Date.now();
-          if (h === 'left') {
-            const glove = gloveRef.current;
-            if (!glove || !imuCtrlLRef.current) return;
-            const dtL = sampleDt(detail, tN - (dualRef.current.lastLeftTs || tN));
-            dualRef.current.lastLeftTs = tN;
-            dualRef.current.left = { sample, out: glove.feedLeft(sample, dtL), ts: tN }; // feedLeft: nastavenia a korekcia osí ľavej ruky
-            return;
-          }
-          dualRef.current.rightTs = tN;
-          dualL = dualRef.current.left;
-          if (!dualL || tN - dualL.ts > 1000) return; // čakáme na obe zariadenia
-        }
-
         const now = Date.now();
         const last = lastImuTsRef.current ?? now;
         const dt = sampleDt(detail, now - last); // hodiny streamera (utils/sampleClock.ts)
         lastImuTsRef.current = now;
         lastSampleAtRef.current = performance.now();
 
-        // Dve ruky: grip platí len keď stláčajú všetkých 5 prstov OBE ruky
         // stisk ruky s hysterézou (fingerCalibration.handGrip): začne pri 5 prstoch, drží pri 4, krátko aj pri 3
-        const grip = gripOf(sample, cfg) && (!dualL || gripOf(dualL.sample, cfg));
+        const grip = gripOf(sample, cfg);
 
         // Ruka podľa zariadenia (stream posiela 'hand'), ako v menu a v kreslení; výber v menu len ako záloha
-        const leftMain = !dualHands && (detail.hand === 'left' ? true : detail.hand === 'right' ? false : useLeftHand);
+        const leftMain = detail.hand === 'left' ? true : detail.hand === 'right' ? false : useLeftHand;
         // Pohyb ruky -> kurzor (utils/gloveCursor.ts): náklon, zmrazenie pri stisku/uvoľnení, vynulovanie, 3 s stisk mimo blokov = nový nulový bod
-        const st = gloveRef.current!.step({ sample, hand: leftMain ? 'left' : 'right', hold: grip, dt, left: dualL });
+        const st = gloveRef.current!.step({ sample, hand: leftMain ? 'left' : 'right', hold: grip, dt });
         const outMain = st.out;
         if (st.rolled !== handRolledRef.current) { handRolledRef.current = st.rolled; setHandRolled(st.rolled); }
         const { position, gyro } = st;
@@ -614,7 +570,7 @@ export function PentominoGame({
     };
     window.addEventListener('imu-sample', wrappedSample as EventListener);
     return () => window.removeEventListener('imu-sample', wrappedSample as EventListener);
-  }, [wsConnected, isCalibrated, showCalibrationModal, useLeftHand, dualHands, cfg]);
+  }, [wsConnected, isCalibrated, showCalibrationModal, useLeftHand, cfg]);
 
 
   // Kontrola výhry
@@ -1242,11 +1198,6 @@ export function PentominoGame({
 
       {/* Calibration Modal always present, but only visible if context says so */}
       <CalibrationModal useLeftHand={useLeftHand} />
-      {dualHands && dualMissing && wsConnected && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-xl bg-amber-100 text-amber-900 shadow-lg text-sm font-medium">
-          Režim dvoch rúk: nedostávam dáta z {dualMissing === 'obe ruky' ? 'oboch zariadení' : `zariadenia (${dualMissing})`}. Skontrolujte pripojenie.
-        </div>
-      )}
 
       {/* Vertikálne centrovať hernú plochu a bočný panel */}
       <div

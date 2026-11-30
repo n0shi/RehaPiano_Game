@@ -1,6 +1,7 @@
 // Indikátor plynulosti pre testerov: FPS, čas snímky, dlhé úlohy a tok vzoriek z rukavice. Zapína/vypína sa klávesou F8
 // (stav sa pamätá v prehliadači). Pomáha rozlíšiť, či "laguje" kreslenie (nízke FPS, dlhé snímky) alebo dáta z rukavice
-// (málo vzoriek za sekundu, dlhé medzery medzi nimi).
+// (málo vzoriek za sekundu, dlhé medzery medzi nimi). Posledný riadok ukazuje stav rukavice: ktorá ruka posiela dáta, koľko prstov
+// je stlačených, či je stisk ruky zapnutý (trvalo zapnutý stisk zastaví kurzor) a či rukavica posiela kvaternión.
 //
 // Hodnoty sa zapisujú priamo do DOM (bez stavu Reactu), aby samotné meranie hru neprekresľovalo.
 import { useEffect, useRef, useState } from 'react';
@@ -46,7 +47,19 @@ export function PerfOverlay() {
       observer.observe({ type: 'longtask', buffered: false } as PerformanceObserverInit);
     } catch { observer = null; }
 
-    const onSample = () => {
+    let glove = { hand: '?', count: -1, grip: false, cal: false, quat: false };
+    const onSample = (ev: Event) => {
+      const d = (ev as CustomEvent).detail;
+      if (d) {
+        const f = d.fingers;
+        glove = {
+          hand: d.hand === 'left' ? 'ľavá' : d.hand === 'right' ? 'pravá' : '?',
+          count: typeof f?.count === 'number' ? f.count : -1,
+          grip: !!f?.grip,
+          cal: !!f?.calibrated,
+          quat: d.imu?.quatW !== undefined,
+        };
+      }
       const t = performance.now();
       if (lastSample) maxGap = Math.max(maxGap, t - lastSample);
       lastSample = t;
@@ -79,7 +92,10 @@ export function PerfOverlay() {
           `snímka     ${avg.toFixed(1)} ms (max ${maxFrame.toFixed(0)})\n` +
           `trhnutia   ${longFrames.length} / 10 s (> ${LONG_FRAME_MS} ms)\n` +
           (observer ? `dlhé úlohy ${longTasks.length} / 10 s\n` : '') +
-          `rukavica   ${samples.length} vz./s (medzera max ${maxGap.toFixed(0)} ms)`;
+          `rukavica   ${samples.length} vz./s (medzera max ${maxGap.toFixed(0)} ms)\n` +
+          (samples.length
+            ? `ruka       ${glove.hand} | prsty ${glove.count < 0 ? '?' : glove.count}/5 ${glove.cal ? '(kalibr.)' : '(pevný prah)'} | stisk ${glove.grip ? 'ÁNO' : 'nie'} | kvat. ${glove.quat ? 'áno' : 'NIE'}`
+            : 'ruka       žiadne dáta');
         el.dataset.bad = n < 45 || maxFrame > 100 ? 'true' : 'false';
       }
       maxFrame = 0; maxGap = 0;

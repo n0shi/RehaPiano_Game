@@ -4,6 +4,8 @@ import SingleIMUController from '../utils/imuController';
 import { applyAxisCorr } from '../utils/axisCalibration';
 import { gripOf } from '../utils/fingerCalibration';
 import { applyCursorModel } from '../utils/cursorModel';
+import { TremorFilter, cursorTremorConfig } from '../utils/tremorFilter';
+import { HAND_POS_ALPHA } from '../utils/gloveCursor';
 import { useCalibration } from '../context/CalibrationContext';
 import { useConfig } from '../config/ConfigContext';
 
@@ -32,16 +34,15 @@ type Props = {
 };
 
 export function MenuCursor({ screen, leftHand }: Props) {
-  const { neutralQuat, neutralQuats, handMode, showCalibrationModal } = useCalibration();
+  const { neutralQuat, showCalibrationModal } = useCalibration();
   const cfg = useConfig() as any;
   const elRef = useRef<HTMLDivElement>(null);
   const ctrlRef = useRef<SingleIMUController | null>(null);
   const needRecenterRef = useRef(true);
-  const propsRef = useRef({ screen, leftHand, handMode, showCalibrationModal });
-  propsRef.current = { screen, leftHand, handMode, showCalibrationModal };
+  const propsRef = useRef({ screen, leftHand, showCalibrationModal });
+  propsRef.current = { screen, leftHand, showCalibrationModal };
 
-  const dual = handMode === 'dual';
-  const neutral = dual ? neutralQuats.right : neutralQuat;
+  const neutral = neutralQuat;
   const neutralRef = useRef<any>(null);
   neutralRef.current = neutral;
 
@@ -54,7 +55,10 @@ export function MenuCursor({ screen, leftHand }: Props) {
       c.linearTilt = true; // diagonály bez blokovania osí
       c.angleTilt = true; // lineárny uhol náklonu (bez saturácie/obratu pri veľkom náklone)
       c.precisionScale = 1; // stisk prstov nesmie meniť citlivosť kurzora
-      c.oneEuro = true;
+      // vyhladenie ako v hrách: krátke EMA v kontroléri + tlmenie trasu na kurzore (TremorFilter nižšie). Predtým One Euro v kontroléri
+      // po osiach, ktorý sa trasom otváral (rýchlosť po osiach tras zdvihne), takže chvenie skoro netlmil.
+      c.oneEuro = false;
+      c.posAlpha = HAND_POS_ALPHA;
       c.tiltDeadzone = TILT_DEADZONE;
       // bez saturácie: pri okraji sa dá kurzor vždy odtiahnuť späť. Mŕtva zóna ostáva (predvolených 0,05 rad): bez nej sa kurzor
       // v pokoji "túla" (v zázname ~110 px pri pokoji, s ňou ~12 px) – kvôli chveniu ruky
@@ -82,6 +86,8 @@ export function MenuCursor({ screen, leftHand }: Props) {
   useEffect(() => {
 
     const pos = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    const tremor = new TremorFilter(cursorTremorConfig(), window.innerHeight / 2); // tlmenie trasu kurzora (utils/tremorFilter.ts)
+    tremor.reset(pos);
     const anchor = { x: pos.x, y: pos.y }; // bod, v ktorom bol kurzor pri poslednom vynulovaní náklonu
     const history: { t: number; x: number; y: number }[] = [];
     let wasGrip = false;
@@ -141,8 +147,6 @@ export function MenuCursor({ screen, leftHand }: Props) {
       if ((window as any).__modalOpen || p.showCalibrationModal) return;
       const d = (ev as CustomEvent).detail;
       if (!d) return;
-      // v režime dvoch rúk riadi kurzor len pravá ruka
-      if (p.handMode === 'dual' && d.hand && d.hand !== 'right') return;
       const ctrl = ctrlRef.current;
       if (!ctrl) return;
 
@@ -157,7 +161,7 @@ export function MenuCursor({ screen, leftHand }: Props) {
         anchor.x = pos.x; anchor.y = pos.y;
       }
 
-      const left = p.handMode === 'dual' ? false : d.hand === 'left' ? true : d.hand === 'right' ? false : p.leftHand;
+      const left = d.hand === 'left' ? true : d.hand === 'right' ? false : p.leftHand;
       applyAxisCorr(ctrl, left ? 'left' : 'right');
       const seqBefore = ctrl.recenterSeq;
       const out = ctrl.update({ imu: d.imu || {}, adc: d.adc || [], ts: now, fingers: d.fingers } as any, dt);
@@ -195,7 +199,9 @@ export function MenuCursor({ screen, leftHand }: Props) {
             else syncAnchor();
           }
         } else {
-          pos.x = tx; pos.y = ty;
+          tremor.unit = window.innerHeight / 2; // jednotka polohy = polovica obrazovky (ako v hrách)
+          const q = tremor.filter({ x: tx, y: ty }, dt);
+          pos.x = q.x; pos.y = q.y;
         }
         history.push({ t: now, x: pos.x, y: pos.y });
         while (history.length && now - history[0].t > HISTORY_MS) history.shift();
@@ -204,7 +210,7 @@ export function MenuCursor({ screen, leftHand }: Props) {
         if (releaseUntil) { releaseUntil = 0; syncAnchor(); } // nový stisk ešte počas zmrazenia
         // Hrana stisku = cieľ je pod polohou spred CLICK_LOOKBACK_MS (kým sa ruka nerozhýbala stiskom)
         const ref = history.find((h) => now - h.t <= CLICK_LOOKBACK_MS) ?? history[history.length - 1];
-        if (ref) { pos.x = ref.x; pos.y = ref.y; }
+        if (ref) { pos.x = ref.x; pos.y = ref.y; tremor.reset(pos); }
         clickTarget = targetAt(pos.x, pos.y);
         setHover(clickTarget);
         gripSince = now; gripStill = { x: tx, y: ty }; calibrated = false;
@@ -216,6 +222,7 @@ export function MenuCursor({ screen, leftHand }: Props) {
           ctrl.recenter(d.imu || {});
           // nový nulový bod v tejto polohe ruky a kurzor do stredu obrazovky
           pos.x = window.innerWidth / 2; pos.y = window.innerHeight / 2;
+          tremor.reset(pos);
           anchor.x = pos.x; anchor.y = pos.y;
           history.length = 0;
           clickTarget = null; calibrated = true;

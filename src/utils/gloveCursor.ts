@@ -11,9 +11,8 @@
 import SingleIMUController, { type Sample } from './imuController';
 import { applyAxisCorr } from './axisCalibration';
 import { applyCursorModel } from './cursorModel';
-import { normalizeImuSample } from './imuNormalize';
 import { SpeedGain, PENTOMINO_SPEED_GAIN } from './speedGain';
-import { fuseSigned, DUAL_LEFT_GYRO_SIGN } from './dualHands';
+import { TremorFilter, cursorTremorConfig } from './tremorFilter';
 
 // Pohyb ruky -> kurzor je rovnaký ako v "Skúške kreslenia" (ShapeTraceModal), kde vpravo/vľavo/hore/dole funguje dobre:
 // lineárne (bez krivky odozvy), bez mŕtvej zóny, zosilnenie 1 v oboch osiach, bez One Euro filtra.
@@ -30,7 +29,7 @@ export const HAND_RESPONSE_CURVE = 0;
 export const HAND_TILT_DEADZONE = 0;
 // Menej vyhladenia ako v kreslení (0,35 + posAlpha 0,28 dávalo ~50 ms oneskorenia); bloky idú po bunkách s hysteréziou,
 // takže tremor sa na nich neprejaví.
-export const CURSOR_SMOOTH = 0.6;
+export const CURSOR_SMOOTH = 0.6; // pôvodné vyhladenie kurzora (EMA na vzorku); nahradil ho TremorFilter, ostáva na porovnanie (tools/tremor_eval.ts)
 export const HAND_POS_ALPHA = 0.45;
 export const GRIP_RECENTER_MS = 180; // po stisku prstov (ruka sa pri stisku hýbe) sa náklon vynuluje v aktuálnej polohe: tak sa rozpozná aj otočená ruka ("kosť") a korekcie osí platia okolo skutočného nuly
 export const CALIB_HOLD_MS = 3000;   // stisk bez pohybu takto dlho (ak to hra povolí) = nový nulový bod ruky a kurzor do stredu (3 s, aby sa nezamenilo s bežným stiskom)
@@ -97,8 +96,6 @@ export type GloveCursorInput = {
   /** stisk podľa hry */
   hold: boolean;
   dt: number;
-  /** režim dvoch rúk: posledná vzorka a výstup kontroléra ľavej ruky (pozri feedLeft) */
-  left?: { sample: any; out: any } | null;
   now?: number;
 };
 
@@ -106,7 +103,7 @@ export type GloveCursorStep = {
   position: Pos;
   out: ReturnType<SingleIMUController['update']>;
   rolled: boolean;
-  /** gyro °/s; dve ruky: len pohyb, na ktorom sa obe zhodnú */
+  /** gyro °/s v konvencii pravej rukavice (pozri imuController.handGyro) */
   gyro: { x: number; y: number; z: number };
   /** 0..1 priebeh dlhého stisku (nový nulový bod), 0 = nič */
   calibProg: number;
@@ -116,7 +113,6 @@ export type GloveCursorStep = {
 
 export class GloveCursor {
   readonly ctrl: SingleIMUController = createCursorController();
-  ctrlL: SingleIMUController | null = null;
   private anchor: Pos = { x: 0, y: 0 };
   private last: Pos = { x: 0, y: 0 };
   private prevGrip = false;
@@ -128,21 +124,10 @@ export class GloveCursor {
   private calibPos: Pos = { x: 0, y: 0 };
   private speed = new SpeedGain(PENTOMINO_SPEED_GAIN);
   private speedSeq = -1;
+  // tlmenie trasu (utils/tremorFilter.ts) namiesto EMA CURSOR_SMOOTH: pri pomalom pohybe a v pokoji silné, pri rýchlom sa otvorí
+  private tremor = new TremorFilter(cursorTremorConfig());
 
   constructor(public hooks: GloveCursorHooks = {}) {}
-
-  /**
-   * Kontrolér ľavej ruky pre režim dvoch rúk (vytvorí sa pri prvej potrebe). Nastavený rovnako ako hlavný (createCursorController):
-   * predtým to bol holý SingleIMUController so starým modelom (tanh, mŕtva zóna 0,05, saturácia na ±1, precisionScale 1,5 = stisk
-   * zmenil citlivosť ľavej ruky 1,5× a kurzor pri stisku skočil) a bez korekcie osí ľavej ruky – a jeho poloha sa priemerovala s pravou.
-   */
-  ensureLeft(): SingleIMUController {
-    if (!this.ctrlL) {
-      this.ctrlL = createCursorController();
-      applyAxisCorr(this.ctrlL, 'left');
-    }
-    return this.ctrlL;
-  }
 
   get position(): Pos { return { ...this.last }; }
 
@@ -150,6 +135,7 @@ export class GloveCursor {
   reset() {
     this.anchor = { x: 0, y: 0 };
     this.last = { x: 0, y: 0 };
+    this.tremor.reset(this.last);
   }
 
   /**
@@ -159,14 +145,10 @@ export class GloveCursor {
   setPosition(p: Pos) {
     const dx = p.x - this.last.x, dy = p.y - this.last.y;
     this.last = { ...p };
+    this.tremor.reset(p);
     this.anchor = { x: this.anchor.x + dx, y: this.anchor.y + dy };
     if (this.freeze.pos) this.freeze.pos = { ...p };
     this.hist = [];
-  }
-
-  private recenterAll(sample: Sample, left: { sample: any } | null | undefined) {
-    this.ctrl.recenter(sample.imu);
-    if (left) this.ctrlL?.recenter(left.sample.imu);
   }
 
   /** Jedna vzorka hlavnej ruky. */
@@ -174,34 +156,24 @@ export class GloveCursor {
     const ctrl = this.ctrl;
     const now = inp.now ?? performance.now();
     const grip = inp.hold;
-    const dualL = inp.left ?? null;
 
     applyAxisCorr(ctrl, inp.hand);
     // počas stisku sa nulový bod (a rozpoznanie otočenej ruky) nesmie meniť, inak vznikne neviditeľná stena
     ctrl.freezePose = grip;
-    if (this.ctrlL) this.ctrlL.freezePose = grip; // dve ruky: platí aj pre ľavú (jej vzorky idú cez feedLeft)
     const seqBefore = ctrl.recenterSeq;
     const out = ctrl.update(inp.sample, inp.dt);
     if (ctrl.recenterSeq !== seqBefore) this.anchor = { ...this.last };
 
-    // Gyro (°/s). Dve ruky: započíta sa len keď sa obe hýbu rovnakým smerom.
-    const nMain = normalizeImuSample(inp.sample.imu, 1);
-    const nLeft = dualL ? normalizeImuSample(dualL.sample.imu, 1) : null;
-    const gyro = {
-      x: nLeft ? fuseSigned(nMain.gyroX_dps, nLeft.gyroX_dps, 1, DUAL_LEFT_GYRO_SIGN.x) : nMain.gyroX_dps,
-      y: nLeft ? fuseSigned(nMain.gyroY_dps, nLeft.gyroY_dps, 1, DUAL_LEFT_GYRO_SIGN.y) : nMain.gyroY_dps,
-      z: nLeft ? fuseSigned(nMain.gyroZ_dps, nLeft.gyroZ_dps, 1, DUAL_LEFT_GYRO_SIGN.z) : nMain.gyroZ_dps,
-    };
+    // Gyro (°/s) v konvencii pravej rukavice: ľavá ruka ho má z kontroléra prepočítané podľa anatómie (imuController.handGyro), takže
+    // otočenie zápästia otočí blok rovnakým smerom ako pravou rukou a prevrat funguje aj so zrkadlovou rukavicou.
+    const gyro = { ...out.gyroRaw };
 
     // Poloha -1..1 v súradniciach obrazovky. Zrkadlenie osí ako v menu a v "Skúške kreslenia":
-    // ľavá ruka (x, -y), pravá (-x, y). Dve ruky: priemer polôh oboch rúk.
-    const mainPos = inp.hand === 'right'
+    // ľavá ruka (x, -y), pravá (-x, y).
+    const handPos = inp.hand === 'right'
       ? { x: -out.posNorm.x, y: out.posNorm.y }
       : { x: out.posNorm.x, y: -out.posNorm.y };
-    const rawBoth = dualL
-      ? { x: (mainPos.x + dualL.out.posNorm.x) / 2, y: (mainPos.y - dualL.out.posNorm.y) / 2 }
-      : mainPos;
-    const rawLin = { x: rawBoth.x * HAND_X_GAIN, y: rawBoth.y * HAND_Y_SCALE };
+    const rawLin = { x: handPos.x * HAND_X_GAIN, y: handPos.y * HAND_Y_SCALE };
     // po vynulovaní náklonu surová poloha skočí k nule: zosilnenie podľa rýchlosti sa vtedy začína odznova
     const seqNow = ctrl.recenterSeq;
     const rawPos = HAND_SPEED_GAIN ? this.speed.apply(rawLin, inp.dt, this.speedSeq !== seqNow) : rawLin;
@@ -230,6 +202,7 @@ export class GloveCursor {
         fr.until = now + RELEASE_FREEZE_MS;
         fr.release = true;
         this.last = { ...fr.pos }; // bez dobehu vyhladenia: kurzor ostane presne tam, kde bol
+        this.tremor.reset(this.last);
       }
       this.prevGrip = grip;
     }
@@ -243,11 +216,7 @@ export class GloveCursor {
     const clamped = { x: Math.max(-1, Math.min(1, tgtX)), y: Math.max(-1, Math.min(1, tgtY)) };
     // pri okraji sa kotva posúva s kurzorom, aby sa nenahromadil náklon a kurzor sa dal vždy odtiahnuť od steny
     anchor.x += clamped.x - tgtX; anchor.y += clamped.y - tgtY;
-    const prevPos = this.last;
-    const position = {
-      x: prevPos.x + CURSOR_SMOOTH * (clamped.x - prevPos.x),
-      y: prevPos.y + CURSOR_SMOOTH * (clamped.y - prevPos.y),
-    };
+    const position = this.tremor.filter(clamped, inp.dt);
     this.last = position;
     this.hist.push({ t: now, x: position.x, y: position.y });
     while (this.hist.length && this.hist[0].t < now - HISTORY_MS) this.hist.shift();
@@ -256,7 +225,7 @@ export class GloveCursor {
     // neutrálnej polohy zápästia). Kurzor ostáva spojitý cez kotvu.
     const rolledNow = !!out.rolled;
     if (recenterAfterRelease && !rolledNow) {
-      this.recenterAll(inp.sample, dualL);
+      ctrl.recenter(inp.sample.imu);
       this.anchor = { ...position };
     }
 
@@ -266,7 +235,7 @@ export class GloveCursor {
       if (!this.gripRecentered && now - this.gripStart >= GRIP_RECENTER_MS && (this.hooks.canGripRecenter?.() ?? true)) {
         this.gripRecentered = true;
         if (!rolledNow) {
-          this.recenterAll(inp.sample, dualL);
+          ctrl.recenter(inp.sample.imu);
           this.anchor = { ...this.last };
         }
       }
@@ -287,10 +256,11 @@ export class GloveCursor {
       const held = now - this.calibStart;
       calibProg = held > CALIB_SHOW_MS ? Math.min(1, held / CALIB_HOLD_MS) : 0;
       if (held >= CALIB_HOLD_MS) {
-        this.recenterAll(inp.sample, dualL);
+        ctrl.recenter(inp.sample.imu);
         // nový nulový bod v tejto polohe ruky a kurzor do stredu; zmrazenie pri uvoľnení ho tam udrží
         this.anchor = { x: 0, y: 0 };
         this.last = { x: 0, y: 0 };
+        this.tremor.reset(this.last);
         this.hist = [];
         this.calibStart = 0;
         calibProg = 0;
@@ -301,13 +271,6 @@ export class GloveCursor {
     }
 
     return { position: { ...this.last }, out, rolled: rolledNow, gyro, calibProg, calibrated };
-  }
-
-  /** Režim dvoch rúk: vzorka ľavej ruky len aktualizuje jej kontrolér; výsledok sa odovzdá do step() ako `left`. */
-  feedLeft(sample: Sample, dt: number) {
-    const c = this.ensureLeft();
-    applyAxisCorr(c, 'left'); // uložená "Kalibrácia osí" ľavej ruky, zrkadlenie osí ľavej ruky
-    return c.update(sample, dt);
   }
 }
 

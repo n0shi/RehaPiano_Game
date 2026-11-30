@@ -39,7 +39,12 @@ export type FingerState = {
 
 const STORAGE_KEY = 'rehapiano.fingerCal.v1';
 const ON_FRAC_MIN = 0.35;
-const ON_FRAC_MAX = 0.6;  // v otočenej polohe je stisk slabší (46–67 % stisku v zvyčajnej polohe); 0,6 ho ešte zachytí a znižuje falošné stisky od pohybu zápästia
+// Horná hranica prahu zopnutia. Bola 0,6 (v otočenej polohe je stisk slabší, 46–67 % stisku v zvyčajnej). Ľavá rukavica (záznam
+// pose_20261123_094218) má pri pohybe zápästia bez stisku výchylku až 0,7–6,5× sily stisku, takže prah 0,6 zopol prst už od pohybu
+// (falošný stisk pri pohyboch 32 %). S hranicou 0,85 je prah nad výchylkou od pohybu tam, kde sa to dá: falošný stisk 32 -> 20 %
+// (pravá rukavica v otočenej polohe 35 -> 17 %), zachytenie skutočného stisku ostáva (ľavá 94 -> 93 %, pravá 85 -> 83 %).
+// Prst s malou výchylkou od pohybu má prah stále motion + 10 % (najmenej 35 %), takže slabší stisk v otočenej polohe sa zachytí ako predtým.
+const ON_FRAC_MAX = 0.85;
 const MOTION_MARGIN = 0.1;
 const OFF_RATIO = 0.6;
 const MIN_RANGE = 250;            // menší rozdiel stisk − pokoj sa považuje za nespoľahlivý prst
@@ -95,10 +100,16 @@ export function clearFingerCal(hand?: unknown) {
   try { localStorage.setItem(scopedKey(STORAGE_KEY), JSON.stringify(cache)); } catch { /* ignore */ }
 }
 
-/** Prahové hodnoty pre jeden prst z kalibrácie (bez driftu). */
+/**
+ * Prahové hodnoty pre jeden prst z kalibrácie (bez driftu). Rozsah `range` je so znamienkom: tenzometer, ktorý pri stisku klesá
+ * (zrkadlovo zapojená ľavá rukavica), má range < 0 a všetky podiely (v − rest) / range vychádzajú rovnako ako pri rastúcom.
+ * Predtým range = max(1, stisk − pokoj): pri klesajúcom signáli 1, takže prst bol "stlačený" už pri šume a stisk ruky ostal trvalo zapnutý
+ * (kurzor v menu stál, Pentomino čakalo na uvoľnenie prstov).
+ */
 export function fingerThreshold(cal: FingerCal, i: number) {
   const rest = cal.rest[i];
-  const range = Math.max(1, cal.grip[i] - rest);
+  const span = cal.grip[i] - rest;
+  const range = Math.abs(span) < 1 ? 1 : span;
   const motionFrac = Math.max(0, cal.motion[i] - rest) / range;
   const onFrac = Math.min(ON_FRAC_MAX, Math.max(ON_FRAC_MIN, motionFrac + MOTION_MARGIN));
   let offFrac = onFrac * OFF_RATIO;
@@ -106,7 +117,7 @@ export function fingerThreshold(cal: FingerCal, i: number) {
   if (typeof hold === 'number' && Number.isFinite(hold)) {
     offFrac = Math.max(OFF_FRAC_MIN, Math.min(offFrac, (hold - rest) / range - HOLD_MARGIN));
   }
-  return { rest, range, onFrac, offFrac, reliable: cal.grip[i] - rest >= Math.max(MIN_RANGE, 6 * cal.noise[i]) };
+  return { rest, range, onFrac, offFrac, reliable: Math.abs(span) >= Math.max(MIN_RANGE, 6 * cal.noise[i]) };
 }
 
 /** Pôvodné pevné pravidlo (bez kalibrácie). */
@@ -120,7 +131,18 @@ export function legacyPressed(v: number, cfg?: any) {
 type Runtime = { pressed: boolean[]; drift: number[] };
 const runtime: Partial<Record<FingerHandKey, Runtime>> = {};
 
-type GripRuntime = { grip: boolean; lowSince: number };
+type GripRuntime = { grip: boolean; lowSince: number; hist: { t: number; L: number }[]; rearmFrom: number | null };
+// Uvoľnenie podľa rýchleho poklesu sily stisku. Prsty "zaseknuté" v stlačenom stave: pri ľavej rukavici ohnuté zápästie drží tenzometre
+// nad prahom uvoľnenia aj po otvorení ruky, takže stisk ostal zapnutý (na zázname 19 % pokoja po stisku). Otvorenie ruky je však rýchly
+// pokles celkovej sily (súčet úrovní prstov) – stisk končí, keď sila klesne pod RELEASE_DROP maxima za posledných RELEASE_WINDOW_MS.
+// Pomalé povolenie (silný stisk a potom pohodlné držanie) to nespustí: maximum v okne ide s ním. Na záznamoch: zaseknutie 19 -> 0 %,
+// držanie stisku počas otáčania ruky ostáva (82 %).
+const RELEASE_DROP = 0.65;
+const RELEASE_WINDOW_MS = 400;
+const RELEASE_MIN_PEAK = 0.4; // na prst: pod týmto súčtom (× počet prstov) nejde o skutočný stisk, pokles sa nehodnotí
+// Po uvoľnení poklesom ostávajú prsty pri ohnutom zápästí nad prahom zopnutia; nový stisk až keď sila znova stúpne aspoň o toľko
+// (na prst, oproti najnižšej hodnote po uvoľnení) – teda nový stisk, nie doznievajúci signál
+const REARM_RISE = 0.3;
 const gripRuntime: Partial<Record<FingerHandKey, GripRuntime>> = {};
 
 // Kalibrácia je uložená pre každého používateľa zvlášť: pri zmene používateľa sa zahodí načítaná kalibrácia aj rozpracovaný stav prstov
@@ -129,17 +151,45 @@ onUserScopeChange(() => {
   for (const k of Object.keys(runtime)) runtime[k as FingerHandKey] = undefined;
   for (const k of Object.keys(gripRuntime)) gripRuntime[k as FingerHandKey] = undefined;
 });
-/** Stisk celej ruky z počtu stlačených prstov: začne pri všetkých 5, drží pri 4, pri 3 ešte GRIP_DROPOUT_MS, pri 2 a menej končí hneď. */
-function handGrip(key: FingerHandKey, count: number, now: number): boolean {
-  const g = (gripRuntime[key] ??= { grip: false, lowSince: 0 });
-  if (!g.grip) { if (count >= FINGER_COUNT) { g.grip = true; g.lowSince = 0; } return g.grip; }
+/**
+ * Stisk celej ruky z počtu stlačených prstov: začne pri všetkých 5, drží pri 4, pri 3 ešte GRIP_DROPOUT_MS, pri 2 a menej končí hneď.
+ * `force` = súčet úrovní prstov (len s kalibráciou): rýchly pokles = uvoľnenie aj keď prsty ešte ostávajú nad prahom (pozri RELEASE_DROP).
+ * Vracia aj `dropped`, keď stisk skončil poklesom (ďalší stisk až po novom náraste sily, pozri REARM_RISE).
+ */
+function handGrip(key: FingerHandKey, count: number, now: number, force?: number): { grip: boolean; dropped: boolean } {
+  const g = (gripRuntime[key] ??= { grip: false, lowSince: 0, hist: [], rearmFrom: null });
+  if (!g.grip) {
+    g.hist.length = 0;
+    if (g.rearmFrom !== null) {
+      if (force === undefined || count < FINGER_COUNT) g.rearmFrom = null; // prsty sa uvoľnili aj podľa prahov: platí bežné pravidlo
+      else {
+        g.rearmFrom = Math.min(g.rearmFrom, force);
+        if (force < g.rearmFrom + REARM_RISE * FINGER_COUNT) return { grip: false, dropped: false };
+        g.rearmFrom = null; // sila znova stúpla: nový stisk
+      }
+    }
+    if (count >= FINGER_COUNT) { g.grip = true; g.lowSince = 0; }
+    if (g.grip && force !== undefined) g.hist.push({ t: now, L: force });
+    return { grip: g.grip, dropped: false };
+  }
+  if (force !== undefined) {
+    const h = g.hist;
+    h.push({ t: now, L: force });
+    while (h.length > 1 && h[0].t < now - RELEASE_WINDOW_MS) h.shift();
+    let peak = 0;
+    for (const e of h) peak = Math.max(peak, e.L);
+    if (peak > RELEASE_MIN_PEAK * FINGER_COUNT && force < RELEASE_DROP * peak) {
+      g.grip = false; g.lowSince = 0; h.length = 0; g.rearmFrom = force;
+      return { grip: false, dropped: true };
+    }
+  }
   if (count >= FINGER_COUNT - 1) g.lowSince = 0;
   else if (count === FINGER_COUNT - 2) {
     if (!g.lowSince) g.lowSince = now;
     if (now - g.lowSince >= GRIP_DROPOUT_MS) g.grip = false;
   } else g.grip = false;
-  if (!g.grip) g.lowSince = 0;
-  return g.grip;
+  if (!g.grip) { g.lowSince = 0; g.hist.length = 0; }
+  return { grip: g.grip, dropped: false };
 }
 
 /**
@@ -157,12 +207,13 @@ export function detectFingers(adc: unknown, hand: unknown, cfg?: any, now: numbe
     return {
       pressed, count,
       level: vals.map((v) => Math.min(1, Math.abs(v) / (thr * 2))), onLevel: vals.map(() => 0.5), calibrated: false,
-      grip: handGrip(handKeyOf(hand), count, now),
+      grip: handGrip(handKeyOf(hand), count, now).grip,
     };
   }
   const key = handKeyOf(hand);
   const rt = (runtime[key] ??= { pressed: new Array(FINGER_COUNT).fill(false), drift: new Array(FINGER_COUNT).fill(0) });
   const level: number[] = [], onLevel: number[] = [];
+  let force = 0; // súčet úrovní prstov (0 = pokoj, 1 na prst = kalibrovaný stisk; nad 2 sa orezáva, aby jeden prst neprevážil)
   for (let i = 0; i < FINGER_COUNT; i++) {
     const t = fingerThreshold(cal, i);
     const rest = t.rest + rt.drift[i];
@@ -171,14 +222,16 @@ export function detectFingers(adc: unknown, hand: unknown, cfg?: any, now: numbe
     // pomalé doladenie pokoja: len uvoľnený prst blízko pokoja (pohyb zápästia a stisk sa do neho nezapočítajú)
     if (!rt.pressed[i] && frac < DRIFT_ZONE) {
       rt.drift[i] += DRIFT_ALPHA * (vals[i] - rest);
-      const lim = DRIFT_LIMIT * t.range;
+      const lim = DRIFT_LIMIT * Math.abs(t.range);
       rt.drift[i] = Math.max(-lim, Math.min(lim, rt.drift[i]));
     }
     level.push(Math.max(0, Math.min(1, frac)));
     onLevel.push(t.onFrac);
+    force += Math.max(0, Math.min(2, frac));
   }
   const count = rt.pressed.filter(Boolean).length;
-  return { pressed: [...rt.pressed], count, level, onLevel, calibrated: true, grip: handGrip(key, count, now) };
+  const g = handGrip(key, count, now, force); // po uvoľnení poklesom ďalší stisk až keď sila znova stúpne (REARM_RISE)
+  return { pressed: [...rt.pressed], count, level, onLevel, calibrated: true, grip: g.grip };
 }
 
 /** Stisk celej ruky zo vzorky (detail udalosti 'imu-sample'); bez detail.fingers platí pôvodné pravidlo: všetkých 5 prstov. */
@@ -220,9 +273,11 @@ export function computeFingerCal(rest: number[][], motion: number[][], grip: num
     out.rest.push(restMed);
     // robustný šum (MAD·1,4826): niekoľko odľahlých vzoriek (dobiehajúce uvoľnenie prstov) ho nenafúkne – (p95 − p05)/2 sa nafúklo až na tisíce
     out.noise.push(Math.max(1, 1.4826 * quantile(r.map((v) => Math.abs(v - restMed)), 0.5)));
-    out.motion.push(motion.length ? quantile(col(motion, i), 0.95) : restMed);
-    out.grip.push(quantile(col(grip, i), 0.5)); // medián držania: konzervatívny odhad sily stisku
-    if (hold.length) (out.hold ??= []).push(quantile(col(hold, i), 0.1)); // takmer najnižšia hodnota pri držaní v pohybe
+    const gripMed = quantile(col(grip, i), 0.5); // medián držania: konzervatívny odhad sily stisku
+    const up = gripMed >= restMed; // smer signálu pri stisku (zrkadlovo zapojený tenzometer klesá)
+    out.motion.push(motion.length ? quantile(col(motion, i), up ? 0.95 : 0.05) : restMed); // najväčšia výchylka od pohybu v smere stisku
+    out.grip.push(gripMed);
+    if (hold.length) (out.hold ??= []).push(quantile(col(hold, i), up ? 0.1 : 0.9)); // najslabší stisk pri držaní v pohybe
   }
   return out;
 }
@@ -234,7 +289,8 @@ const PROV_MAX = 500;
 const PROV_NOISE_K = 5;
 export const provisionalThreshold = (noise: number) => Math.min(PROV_MAX, Math.max(PROV_MIN, PROV_NOISE_K * noise));
 
-/** Predbežné rozpoznanie stisku počas kalibrácie (ešte nie je známa sila stisku): zreteľne nad pokojom. */
+/** Predbežné rozpoznanie stisku počas kalibrácie (ešte nie je známa sila stisku): zreteľne mimo pokoja (v ktoromkoľvek smere). */
 export function provisionalPressed(v: number, rest: number, noise: number) {
-  return v - rest > provisionalThreshold(noise);
+  // v oboch smeroch: smer signálu pri stisku ešte nie je známy (ľavá rukavica môže mať tenzometre zapojené opačne)
+  return Math.abs(v - rest) > provisionalThreshold(noise);
 }

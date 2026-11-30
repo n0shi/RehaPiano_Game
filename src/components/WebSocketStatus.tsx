@@ -53,7 +53,7 @@ export function WebSocketStatus({ renderCalibrationButton, hideCalibrationButton
             const evtDetail = {
               adc: parsed.adc || [],
               imu: parsed.imu || { gyroX: 0, gyroY: 0, gyroZ: 0 },
-              // ktorá ruka (zariadenie) vzorku poslala: 'left' | 'right' (pre režim dvoch rúk)
+              // ktorá ruka (zariadenie) vzorku poslala: 'left' | 'right' (podľa nej sa volia osi a zrkadlenie ruky)
               hand: parsed.hand,
               port: parsed.port,
               // s od predchádzajúcej vzorky tohto zariadenia podľa hodín streamera (null = prvá vzorka); hry ho čítajú cez sampleDt

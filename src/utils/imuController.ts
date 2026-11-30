@@ -125,6 +125,60 @@ const nextRolled = (rollRad: number, current: boolean | null) => {
 };
 
 /**
+ * Ľavá rukavica: otočená poloha podľa krútenia VOČI základnej polohe z kalibrácie (refRoll), v oboch smeroch. Absolútne hranice vyššie sú
+ * namerané na pravej rukavici (základná poloha ~+52°); ľavá je namontovaná zrkadlovo, má iný absolútny uhol, a tak ju zvyčajná poloha
+ * mohla vyzerať ako "otočená" (dostala osi pravej ruky). Rozdiely zodpovedajú pravej ruke: do otočenej pri 47° od základnej, späť pod 17°.
+ */
+export const LEFT_ROLLED_ENTER_DEG = 47;
+export const LEFT_ROLLED_EXIT_DEG = 17;
+const nextRolledLeft = (rollRad: number, refRad: number | null, current: boolean | null) => {
+  if (refRad === null) return false;
+  const d = Math.abs((wrapPi(rollRad - refRad) * 180) / Math.PI);
+  return current ? d > LEFT_ROLLED_EXIT_DEG : d > (current === null ? (LEFT_ROLLED_ENTER_DEG + LEFT_ROLLED_EXIT_DEG) / 2 : LEFT_ROLLED_ENTER_DEG);
+};
+
+/**
+ * Os predlaktia ľavej rukavice v súradniciach senzora (model 'gravity', gestá). Vyladená na zázname ľavej rukavice pose_20261123_094218
+ * (uid 0x00950095; v zázname je A = otočená poloha a B = zvyčajná, nahrávané opačne) tak, aby pohyby vpravo/vľavo/hore/dole išli rovno
+ * v oboch polohách: bočná odchýlka v zvyčajnej polohe 0,238 -> 0,109, v otočenej 0,153 -> 0,098 oproti osi pravej rukavice (FOREARM_AXIS),
+ * od ktorej sa líši o ~20°. Os z rozdielu oboch polôh (-0,48; 0,48; 0,73) vyšla horšie (0,354), lebo pri otočení sa hýbalo aj zápästie.
+ * Jedno sedenie: pri inom nasadení rukavice sa môže líšiť (localStorage 'rehapiano.leftForearmAxis', pozri nižšie).
+ */
+export const LEFT_FOREARM_AXIS: Vec3 = [0.261, 0.341, 0.903];
+/**
+ * Smer osi (k prstom, nie k lakťu) sa určí z kalibrácie: os sa otočí tak, aby "dole" (hore × os) ležalo pozdĺž +Y senzora v základnej
+ * polohe – overené na zázname ľavej rukavice pose_20261123_094218. Ručné doladenie bez prebuildu (a obnoviť stránku):
+ *   localStorage.setItem('rehapiano.leftForearmSign', '-1')            hore/dole je naopak ('1' / '-1' = pevný smer)
+ *   localStorage.setItem('rehapiano.leftForearmAxis', '[x, y, z]')     iná os (napr. iné nasadenie rukavice; vypočíta tools/replay)
+ */
+const LEFT_FOREARM_KEY = 'rehapiano.leftForearmSign';
+const LEFT_FOREARM_AXIS_KEY = 'rehapiano.leftForearmAxis';
+let leftForearmCache: { ref: Quat | null; t: number; axis: Vec3 } | null = null;
+function leftForearmAxis(ref: Quat | null): Vec3 {
+  const now = Date.now();
+  if (leftForearmCache && leftForearmCache.ref === ref && now - leftForearmCache.t < 1000) return leftForearmCache.axis;
+  let override: string | null = null, axisRaw: string | null = null;
+  try { override = localStorage.getItem(LEFT_FOREARM_KEY); axisRaw = localStorage.getItem(LEFT_FOREARM_AXIS_KEY); } catch { /* ignore */ }
+  let base: Vec3 = LEFT_FOREARM_AXIS;
+  try {
+    const a = axisRaw ? JSON.parse(axisRaw) : null;
+    if (Array.isArray(a) && a.length === 3 && a.every(Number.isFinite) && Math.hypot(a[0], a[1], a[2]) > 0.1) base = vUnit(a as Vec3);
+  } catch { /* poškodený záznam = predvolená os */ }
+  let sign = 1;
+  if (override === '1' || override === '-1') sign = Number(override);
+  else if (ref) {
+    const up = upInSensor(ref);
+    const downY = up[2] * base[0] - up[0] * base[2]; // (hore × os)·Y
+    sign = downY >= 0 ? 1 : -1;
+  }
+  const prev = leftForearmCache?.axis;
+  const want = vScale(base, sign);
+  const axis: Vec3 = prev && prev.every((v, i) => v === want[i]) ? prev : want; // rovnaké pole = os sa nezmenila (kontrolér podľa toho prepočíta nulu)
+  leftForearmCache = { ref, t: now, axis };
+  return axis;
+}
+
+/**
  * Oblúk zápästia v otočenej polohe: pri pohybe doprava kurzor uhýna dole (namerané y/x = +0,43, ~23°), doľava je pohyb rovný (±0,04).
  * Korekcia v súradniciach obrazovky ako shear v pôvodnom modeli: y -= ROLLED_SHEAR_RIGHT * max(x, 0).
  * Pôvodne 0,43 (zo staršieho záznamu). Na zázname pose_20261102_110016 (plný rozsah) oblúk takmer nie je (y/x = -0,12) a 0,43 kurzor
@@ -168,10 +222,47 @@ function rolledShearVert(): number {
   return rolledShearVertCache.v;
 }
 
-/** Smer osi Z senzora vo svete: azimut, výška a dĺžka vodorovného priemetu (pri zvislej osi je azimut nedefinovaný). */
-function pointerAngles(q: Quat) {
+/**
+ * Otočená poloha ("pohár", palec hore) v modeli 'gravity', v súradniciach obrazovky (x doprava, y dole, jednotky polohy):
+ *   x' = x + sx·y + qx·y²,   y' = y·(hore: up, dole: down) + sy·x + qy·x²
+ * up/down: pohyb hore je v tejto polohe vychýlenie zápästia k palcu, ktoré má menší rozsah než dole (k malíčku). Na všetkých štyroch
+ * záznamoch (obe ruky) vyšlo vyrovnanie hore ×1,16…1,77, dole ×0,70…0,88, preto rovnaké pre obe ruky (ľavá: dosah hore/dole 0,91 / 1,34 -> 1,09 / 1,18).
+ * sy: ľavá ruka v otočenej polohe išla pri pohybe doprava šikmo hore a doľava šikmo dole (záznam pose_20261123_094218); s sy = 0,15 je
+ * bočná odchýlka (od miesta, kde pohyb začal, ako v tools/replay) 0,097 -> 0,040. Oblúk (qx, qy) na zázname nepomohol (0,052 -> 0,062 / 0,105),
+ * zvislé pohyby sú rovné (0,03 / 0,04). Pravá ruka: sklon sa medzi sedeniami líšil natoľko, že priemer ostatných sedení zhoršil tretie, preto 0.
+ * Doladenie bez prebuildu: localStorage.setItem('rehapiano.rolledFix', '{"left":{"qx":0.2},"right":{"up":1.3}}') a obnoviť stránku.
+ */
+type RolledFix = { sx: number; qx: number; sy: number; qy: number; up: number; down: number };
+export const ROLLED_FIX: Record<'left' | 'right', RolledFix> = {
+  left: { sx: 0, qx: 0, sy: 0.15, qy: 0, up: 1.22, down: 0.85 },
+  right: { sx: 0, qx: 0, sy: 0, qy: 0, up: 1.22, down: 0.85 },
+};
+let rolledFixCache: { raw: string | null; v: Record<'left' | 'right', RolledFix> } = { raw: null, v: ROLLED_FIX };
+function rolledFix(hand: 'left' | 'right'): RolledFix {
+  let raw: string | null = null;
+  try { raw = localStorage.getItem('rehapiano.rolledFix'); } catch { /* bez localStorage platí predvolené */ }
+  if (raw !== rolledFixCache.raw) { // rozparsuje sa len pri zmene uloženého textu
+    let v = ROLLED_FIX;
+    try {
+      const o = raw ? JSON.parse(raw) : null;
+      if (o && typeof o === 'object') {
+        const merge = (h: 'left' | 'right') => {
+          const out = { ...ROLLED_FIX[h] };
+          for (const k of Object.keys(out) as (keyof RolledFix)[]) if (Number.isFinite(o[h]?.[k])) out[k] = o[h][k];
+          return out;
+        };
+        v = { left: merge('left'), right: merge('right') };
+      }
+    } catch { /* poškodený záznam = predvolené */ }
+    rolledFixCache = { raw, v };
+  }
+  return rolledFixCache.v[hand];
+}
+
+/** Smer osi `axis` senzora vo svete: azimut, výška a dĺžka vodorovného priemetu (pri zvislej osi je azimut nedefinovaný). */
+function pointerAngles(q: Quat, axis: Vec3 = [0, 0, 1]) {
   const n = Math.hypot(q.w, q.x, q.y, q.z) || 1;
-  const [px, py, pz] = rotateVecByQuat({ w: q.w / n, x: q.x / n, y: q.y / n, z: q.z / n }, [0, 0, 1]);
+  const [px, py, pz] = rotateVecByQuat({ w: q.w / n, x: q.x / n, y: q.y / n, z: q.z / n }, axis);
   return { az: Math.atan2(py, px), el: Math.asin(Math.max(-1, Math.min(1, pz))), xy: Math.hypot(px, py) };
 }
 
@@ -359,6 +450,10 @@ export class SingleIMUController {
   private refRoll: number | null = null; // krútenie (rad) v základnej polohe z globálnej kalibrácie
   private restAz = 0;
   private restEl = 0;
+  private restForearm = { az: 0, el: 0 }; // smer predlaktia vo svete pri nulovom bode (model 'gravity')
+  private restForearmAxis: Vec3 | null = null; // os, pre ktorú platí restForearm (ľavá ruka ju určuje až podľa kalibrácie)
+  private refQuat: Quat | null = null;          // základná poloha z kalibrácie (ľavá ruka: smer osi predlaktia)
+  private rolledHand: boolean | null = null;    // pre ktorú ruku (screenFlipX) sa naposledy určila poloha
   private profilesSeen: AxisProfile[] | null = null;
   private activeProfile: AxisProfile | null = null;
   private lastRv: Vec3 = [0, 0, 0]; // otočenie od nulového bodu (rotačný vektor, rad) v osiach senzora
@@ -555,6 +650,7 @@ export class SingleIMUController {
   }
 
   public calibrateNeutral(qCurrent: Quat) {
+    this.refQuat = qCurrent;
     this.qNeutralInv = quatConjugate(qCurrent);
     this.setRest(qCurrent);
     this.refRoll = this.restRoll;
@@ -562,12 +658,48 @@ export class SingleIMUController {
   }
 
   private updateRolled() {
-    this.isRolled = nextRolled(this.restRoll, this.rolledKnown ? this.isRolled : null);
+    this.isRolled = this.rolledFor(this.restRoll, this.rolledKnown ? this.isRolled : null);
     this.rolledKnown = true;
+  }
+
+  /** Otočená poloha pri krútení `rollRad`: pravá ruka podľa absolútnych hraníc (namerané), ľavá voči základnej polohe z kalibrácie. */
+  private rolledFor(rollRad: number, current: boolean | null) {
+    return this.screenFlipX ? nextRolled(rollRad, current) : nextRolledLeft(rollRad, this.refRoll, current);
+  }
+
+  /** Os predlaktia v súradniciach senzora pre túto ruku (pravá: FOREARM_AXIS; ľavá: pozri leftForearmAxis). */
+  private forearm(): Vec3 {
+    return this.screenFlipX ? FOREARM_AXIS : leftForearmAxis(this.refQuat ?? this.restQuat);
+  }
+
+  /**
+   * Gyro v konvencii pravej rukavice, na ktorú sú naladené gestá (Pentomino: otáčanie = gyro Z, prevrat = uhlopriečka X/Y; Tetris, presúvanie
+   * blokov: gyro Z). Pravá ruka: bez zmeny. Ľavá: rukavica je zrkadlová, jej osi senzora znamenajú iný pohyb, preto sa gyro rozloží podľa
+   * anatómie – z = otáčanie okolo predlaktia (smer k prstom, rovnaký vizuálny smer ako pravá ruka), uhlopriečka (y−x)/√2 = náklon zápästia
+   * okolo vodorovnej osi naprieč predlaktím, (x+y)/√2 = otočenie okolo zvislice – takto to (približne) vychádza aj pravej rukavici.
+   */
+  private handGyro(imu: ReturnType<typeof normalizeImuSample>): { x: number; y: number; z: number } {
+    const raw = { x: imu.gyroX_dps, y: imu.gyroY_dps, z: imu.gyroZ_dps };
+    if (this.screenFlipX || !imu.quat || imu.quat.w === undefined) return raw;
+    const f = vUnit(this.forearm());
+    const up = upInSensor(imu.quat);
+    const uPerp = vSub(up, vScale(f, vDot(up, f)));
+    if (vLen(uPerp) < 0.2) return raw; // predlaktie takmer zvislo: smery naprieč nie sú definované
+    const u = vUnit(uPerp);
+    const h: Vec3 = [u[1] * f[2] - u[2] * f[1], u[2] * f[0] - u[0] * f[2], u[0] * f[1] - u[1] * f[0]]; // u × f
+    const w: Vec3 = [raw.x, raw.y, raw.z];
+    const twist = vDot(w, f), perp = vDot(w, u), flip = -vDot(w, h);
+    return { x: (perp - flip) / Math.SQRT2, y: (perp + flip) / Math.SQRT2, z: twist };
+  }
+
+  /** Gyro (°/s) surovej vzorky v konvencii pravej rukavice (pozri handGyro); pre hry, ktoré čítajú gyro priamo zo vzorky (Tetris). */
+  public gyroOf(rawImu: RawIMU) {
+    return this.handGyro(normalizeImuSample(rawImu, this.gyroDivisor));
   }
 
   /** Základná poloha rukavice (globálna kalibrácia) bez zmeny nulového bodu – podľa nej sa určí, o koľko je rukavica otočená. */
   public setReferenceQuat(q: Quat) {
+    this.refQuat = q;
     this.refRoll = gravityAngles(q).rho;
     this.updateRolled();
   }
@@ -583,6 +715,7 @@ export class SingleIMUController {
     const pa = pointerAngles(q);
     this.restAz = pa.az;
     this.restEl = pa.el;
+    this.restForearmAxis = null; // smer predlaktia v nulovom bode sa prepočíta pri ďalšej vzorke (os závisí od ruky)
     if (this.refRoll === null) this.refRoll = this.restRoll;
     this.updateRolled();
     this.selectProfile();
@@ -634,9 +767,17 @@ export class SingleIMUController {
 
     this.fPitch = ema(this.fPitch, imu.pitchDeg, this.alphaOrient);
     this.fRoll = ema(this.fRoll, imu.rollDeg, this.alphaOrient);
-    this.fGyroX = ema(this.fGyroX, imu.gyroX_dps, 0.12);
-    this.fGyroY = ema(this.fGyroY, imu.gyroY_dps, 0.12);
-    this.fGyroZ = ema(this.fGyroZ, imu.gyroZ_dps, 0.12);
+    // Ruka sa nastavuje v applyAxisCorr až pri vzorkách, kalibrácia (calibrateNeutral) mohla prísť skôr s predvolenou pravou rukou:
+    // poloha (zvyčajná/otočená) sa pri zmene ruky určí znova podľa pravidiel tej správnej
+    if (this.rolledHand !== this.screenFlipX) {
+      this.rolledHand = this.screenFlipX;
+      this.rolledKnown = false;
+      if (this.restQuat) this.updateRolled();
+    }
+    const gyroNow = this.handGyro(imu); // ľavá ruka: v konvencii pravej rukavice (gestá)
+    this.fGyroX = ema(this.fGyroX, gyroNow.x, 0.12);
+    this.fGyroY = ema(this.fGyroY, gyroNow.y, 0.12);
+    this.fGyroZ = ema(this.fGyroZ, gyroNow.z, 0.12);
 
     // HP on linAcc
     const aX = imu.linAccX;
@@ -669,7 +810,7 @@ export class SingleIMUController {
     this.stillMs = stillNow && !this.freezePose ? this.stillMs + dtSec * 1000 : 0;
     if (this.stillMs > 700 && !this.gripActive && imu.quat && imu.quat.w !== undefined) {
       this.stillMs = 0;
-      if (nextRolled(gravityAngles(imu.quat).rho, this.isRolled) !== this.isRolled) {
+      if (this.rolledFor(gravityAngles(imu.quat).rho, this.isRolled) !== this.isRolled) {
         this.recenter(sample.imu); // nový nulový bod v zistenej polohe; ďalej pokračuje tento istý update
       }
     }
@@ -688,8 +829,10 @@ export class SingleIMUController {
         q = quatMultiply(this.qNeutralInv, q);
       }
       this.lastRv = rotVec(q);
-      const gravity = !this.activeProfile && this.gravityAxes && this.screenFlipX && !!this.gravProfile; // screenFlipX = pravá ruka
-      const builtin = !this.activeProfile && this.isRolled && !gravity;
+      // 'gravity' platí pre obe ruky (ľavá má vlastný smer osi predlaktia). Vstavané osi otočenej polohy (ROLLED_PROFILE) a 3D osi
+      // zvyčajnej polohy sú namerané na pravej rukavici, preto len pre pravú (screenFlipX); ľavá v ostatných modeloch ide pôvodným modelom.
+      const gravity = !this.activeProfile && this.gravityAxes && !!this.gravProfile;
+      const builtin = !this.activeProfile && this.isRolled && !gravity && this.screenFlipX;
       const normal3d = !this.activeProfile && !this.isRolled && this.axes3d && this.screenFlipX && !gravity;
       const prof = this.activeProfile ?? (gravity ? this.gravProfile : builtin ? ROLLED_PROFILE : normal3d ? NORMAL_PROFILE : null);
       if (this.pointerTilt) {
@@ -716,7 +859,25 @@ export class SingleIMUController {
         if (builtin || normal3d || gravity) legacyCorr = false; // vstavané osi sú už zarovnané s obrazovkou: bez natočenia, shear a gains
         // osi "vpravo" a "dole" naučené z pohybov v tejto polohe rukavice (promietnutie rotačného vektora)
         let rx: number, ry: number;
-        if (prof.mx && prof.my) {
+        if (gravity) {
+          // Model 'gravity': poloha z AKTUÁLNEHO smeru predlaktia vo svete (zvislica = gravitácia), nie z osí zamrznutých pri nulovom bode.
+          // Predtým sa osi (eH = -hore, eV = hore × predlaktie) vypočítali v súradniciach senzora len pri recentre/kalibrácii. Po otočení
+          // ruky okolo predlaktia (napr. o 90° do "pohára") bez nového nulového bodu – čo sa v otočenej polohe deje stále, lebo stisk ani
+          // uvoľnenie vtedy nevynulujú – sa pohyb premietal na staré osi: na záznamoch pose_* bočná odchýlka 0,61 (~31°) v otočenej polohe.
+          // Teraz: vpravo/vľavo = zmena azimutu predlaktia (otočenie okolo zvislice), hore/dole = zmena jeho výšky nad vodorovinou.
+          // Otočenie ruky okolo predlaktia smer predlaktia nemení, takže kurzor nehýbe a osi platia v každej polohe ruky.
+          // Pri malom pohybe od nulového bodu dáva presne to isté ako pôvodné osi (rovnaké znamienka aj mierka, rad).
+          const F = this.forearm();
+          if (this.restForearmAxis !== F && this.restQuat) {
+            const f0 = pointerAngles(this.restQuat, F);
+            this.restForearm = { az: f0.az, el: f0.el };
+            this.restForearmAxis = F;
+          }
+          const fa = pointerAngles(imu.quat, F);
+          const w = Math.max(0, Math.min(1, (fa.xy - 0.2) / 0.2)); // predlaktie takmer zvislo: azimut nie je definovaný -> vodorovná zložka plynulo 0
+          rx = -wrapPi(fa.az - this.restForearm.az) * w;
+          ry = -(fa.el - this.restForearm.el);
+        } else if (prof.mx && prof.my) {
           const f = profileFeatures(this.lastRv);
           rx = 0; ry = 0;
           for (let i = 0; i < f.length; i++) { rx += prof.mx[i] * f[i]; ry += prof.my[i] * f[i]; }
@@ -740,6 +901,14 @@ export class SingleIMUController {
           const k = Math.min(this.tiltMax, (mag - dzr) / (1 - dzr)) / mag;
           nx = vx * k * precision;
           ny = vy * k * precision;
+        }
+        if (gravity && this.isRolled) {
+          // otočená poloha v modeli 'gravity': iné zosilnenie hore/dole a (ľavá ruka) vyrovnanie oblúka – pozri rolledFix
+          const fx = this.screenFlipX ? -1 : 1, fy = this.screenFlipY ? -1 : 1;
+          const f = rolledFix(this.screenFlipX ? 'right' : 'left');
+          const x = fx * nx, y = fy * ny; // súradnice obrazovky (x doprava, y dole)
+          nx = fx * (x + f.sx * y + f.qx * y * y);
+          ny = fy * (y * (y < 0 ? f.up : f.down) + f.sy * x + f.qy * x * x);
         }
         if (builtin) {
           const fx = this.screenFlipX ? -1 : 1, fy = this.screenFlipY ? -1 : 1;
@@ -815,10 +984,8 @@ export class SingleIMUController {
       const pitch = Math.abs(this.fPitch - this.pitchOffset) < this.deadzoneDeg ? 0 : this.fPitch - this.pitchOffset;
       const roll = Math.abs(this.fRoll - this.rollOffset) < this.deadzoneDeg ? 0 : this.fRoll - this.rollOffset;
 
-      const normTilt = (v: number) => {
-        const c = Math.max(-1, Math.min(1, v / this.maxTiltDeg));
-        return Math.sign(c) * Math.pow(Math.abs(c), 3);
-      };
+      // Lineárne (predtým tretia mocnina: náklon 10° dal len ~6 % pohybu, takže rukavica bez kvaterniónu kurzorom takmer nehýbala)
+      const normTilt = (v: number) => Math.max(-1, Math.min(1, v / this.maxTiltDeg));
 
       nx = normTilt(roll) * precision;
       ny = normTilt(pitch) * precision;
@@ -970,6 +1137,8 @@ export class SingleIMUController {
       rotateGesture: Math.abs(this.fGyroZ) > 150 ? (this.fGyroZ > 0 ? 'rotate-cw' : 'rotate-ccw') : null,
       // expose smoothed gyro rates for external mapping (deg/s)
       gyro: { x: this.fGyroX, y: this.fGyroY, z: this.fGyroZ },
+      /** gyro tejto vzorky bez vyhladenia (°/s), v konvencii pravej rukavice (pozri handGyro) */
+      gyroRaw: gyroNow,
       // === Nové: Flagy pre hysteréziu gyroskopu ===
       gyroZWasReleased: this.gyroZWasReleased,
       gyroXWasReleased: this.gyroXWasReleased,
